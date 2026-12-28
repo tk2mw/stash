@@ -3,32 +3,49 @@ import { deleteFile, getFile, getSetting, putFile, setSetting } from "./db";
 
 // Where music files live on this computer: a folder the user picks (Chrome and Edge can write to the disk),
 // otherwise inside the browser. Covers always stay in the browser: they aren't the user's files.
+// A second, optional folder can be linked and shown in place: stash only reads it, it never writes there.
 declare global {
   interface Window {
     showDirectoryPicker?: (options?: { id?: string; mode?: "read" | "readwrite"; startIn?: "music" | "documents" | "desktop" }) => Promise<FileSystemDirectoryHandle>;
   }
   interface FileSystemHandle {
-    queryPermission(options: { mode: "readwrite" }): Promise<PermissionState>;
-    requestPermission(options: { mode: "readwrite" }): Promise<PermissionState>;
+    queryPermission(options: { mode: "read" | "readwrite" }): Promise<PermissionState>;
+    requestPermission(options: { mode: "read" | "readwrite" }): Promise<PermissionState>;
   }
 }
 
 // `place` is the folder the user picked (the browser never reveals full paths); `limit` is in bytes.
 export type Folder = { handle: FileSystemDirectoryHandle; place: string; limit: number };
-type State = { supported: boolean; folder: Folder | null; access: PermissionState | null };
+// A folder the user already has, linked so its files stay where they are and are never copied.
+export type LinkedFolder = { handle: FileSystemDirectoryHandle; place: string };
+type State = { supported: boolean; folder: Folder | null; access: PermissionState | null; source: LinkedFolder | null; sourceAccess: PermissionState | null };
 
 const KEY = "folder";
+const SOURCE_KEY = "linked-folder";
 export const DEFAULT_LIMIT = 20e9;
 const listeners = new Set<() => void>();
-let state: State = { supported: typeof window !== "undefined" && typeof window.showDirectoryPicker === "function", folder: null, access: null };
+let state: State = {
+  supported: typeof window !== "undefined" && typeof window.showDirectoryPicker === "function",
+  folder: null,
+  access: null,
+  source: null,
+  sourceAccess: null,
+};
 const set = (patch: Partial<State>) => {
   state = { ...state, ...patch };
   listeners.forEach((l) => l());
 };
 
-// The folder picked last time on this computer. After a browser restart the OK may have to be given again.
-const ready = getSetting<Folder>(KEY)
-  .then(async (folder) => folder && set({ folder, access: await folder.handle.queryPermission({ mode: "readwrite" }) }))
+// The folders picked last time on this computer. After a browser restart the OK may have to be given again.
+const ready = Promise.all([getSetting<Folder>(KEY), getSetting<LinkedFolder>(SOURCE_KEY)])
+  .then(async ([folder, source]) => {
+    const [access, sourceAccess] = await Promise.all([
+      folder ? folder.handle.queryPermission({ mode: "readwrite" }) : null,
+      source ? source.handle.queryPermission({ mode: "read" }) : null,
+    ]);
+    if (folder) set({ folder, access });
+    if (source) set({ source, sourceAccess });
+  })
   .catch(() => undefined);
 
 // file id → its name in the folder. The id in brackets is how stash finds its files again, even in a re-picked folder.
@@ -54,6 +71,30 @@ export function nameFor(id: string, original: string) {
 
 const usable = () => (state.folder && state.access === "granted" ? state.folder.handle : null);
 const askFirst = () => new Error("stash needs your OK to open its folder. Press Allow in Storage.");
+const askLink = () => new Error("stash needs your OK to read the linked folder. Press Allow in Storage.");
+
+// The linked folder's handle, when stash may read it right now.
+export const linkedUsable = () => (state.source && state.sourceAccess === "granted" ? state.source.handle : null);
+
+// A file in the linked folder, found again by its path inside that folder ("Drums/Kick 01.wav").
+// Returns undefined when the file is no longer there; throws when stash may not read the folder yet.
+export async function readLinkedFile(path: string): Promise<File | undefined> {
+  await ready;
+  const dir = linkedUsable();
+  if (!dir) {
+    if (state.source) throw askLink();
+    return undefined;
+  }
+  const parts = path.split("/");
+  try {
+    let d = dir;
+    for (const p of parts.slice(0, -1)) d = await d.getDirectoryHandle(p);
+    return await (await d.getFileHandle(parts.at(-1)!)).getFile();
+  } catch (e) {
+    if ((e as Error).name === "NotFoundError") return undefined;
+    throw e;
+  }
+}
 
 async function write(dir: FileSystemDirectoryHandle, name: string, blob: Blob) {
   const out = await (await dir.getFileHandle(name, { create: true })).createWritable();
@@ -158,8 +199,24 @@ export async function chooseFolder(files: { id: string; name: string }[], onProg
   }
 }
 
+// Pick a folder to link: its files are read where they are, nothing is copied into stash.
+// The picker must be the first await: browsers only open it straight from a click.
+export async function chooseLinkedFolder(): Promise<LinkedFolder> {
+  const picked = await window.showDirectoryPicker!({ id: "stash-link", mode: "read", startIn: "music" });
+  const source: LinkedFolder = { handle: picked, place: picked.name };
+  await setSetting(SOURCE_KEY, source);
+  set({ source, sourceAccess: "granted" });
+  return source;
+}
+
+export async function clearLinkedFolder() {
+  await setSetting(SOURCE_KEY, null);
+  set({ source: null, sourceAccess: null });
+}
+
 export async function allowFolder() {
   if (state.folder) set({ access: await state.folder.handle.requestPermission({ mode: "readwrite" }) });
+  if (state.source) set({ sourceAccess: await state.source.handle.requestPermission({ mode: "read" }) });
 }
 
 export async function setFolderLimit(limit: number) {

@@ -62,12 +62,26 @@ function Shell() {
     if (!tourSeen()) dialog({ kind: "tour" });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // after a browser restart Chrome may want a new OK for the stash folder: ask once, with a button (it needs a click)
-  const { folder, access } = useFolder();
+  // after a browser restart Chrome may want a new OK for the stash folder or the linked one: ask once, with a button (it needs a click)
+  const { folder, access, source, sourceAccess } = useFolder();
   useEffect(() => {
-    if (folder && access === "prompt")
-      toast("Allow stash to open your folder", { description: `Needed to play and save sounds in ${folder.place}.`, action: { label: "Allow", onClick: allowFolder }, timeout: 0 });
-  }, [folder, access]);
+    const needFolder = !!folder && access === "prompt";
+    const needSource = !!source && sourceAccess === "prompt";
+    if (!needFolder && !needSource) return;
+    toast("Allow stash to open your folder", {
+      description: needFolder ? `Needed to play and save sounds in ${folder!.place}.` : `Needed to read and play sounds from ${source!.place}.`,
+      action: { label: "Allow", onClick: allowFolder },
+      timeout: 0,
+    });
+  }, [folder, access, source, sourceAccess]);
+
+  // linked tracks that haven't been read yet (or changed on disk) get their BPM, key and waveform in the background.
+  // Watching how many are waiting starts the work when a folder is linked or rescanned, and picks it back up
+  // after a restart or once access to the linked folder is allowed again.
+  const pendingLinked = state.tracks.filter((t) => t.linked && !t.linked.analyzed && !t.linked.missing).length;
+  useEffect(() => {
+    if (source && sourceAccess === "granted" && pendingLinked > 0) actions.analyzeLinked();
+  }, [source, sourceAccess, pendingLinked, actions]);
 
   // on Packs, the panel follows the pack wheel: start on the first pack
   useEffect(() => {

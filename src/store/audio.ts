@@ -1,4 +1,4 @@
-import { readFile } from "./folder";
+import { readFile, readLinkedFile } from "./folder";
 import type { ItemType, Track } from "./types";
 
 // stash is for producers: audio, packs of sounds, and inside kits MIDI and synth/effect presets. Nothing else.
@@ -9,6 +9,7 @@ const KIT_EXT = ["mid", "midi", "fxp", "fxb", "vstpreset", "aupreset", "nksf", "
 export const extOf = (name: string) => (name.includes(".") ? name.split(".").pop()!.toLowerCase() : "");
 export const isSupported = (name: string) => [...AUDIO_EXT, ...PACK_EXT].includes(extOf(name));
 export const isArchive = (name: string) => PACK_EXT.includes(extOf(name));
+export const isAudio = (name: string) => AUDIO_EXT.includes(extOf(name));
 // what a pack made in stash can hold
 export const isKitFile = (name: string) => isSupported(name) || KIT_EXT.includes(extOf(name));
 // the file picker shows only these
@@ -223,6 +224,12 @@ export async function analyzeFile(file: File): Promise<Analysis> {
 }
 
 export async function audioBlob(track: Track): Promise<Blob> {
+  // a linked sound is read from the user's own folder, every time it plays; there is no copy in stash
+  if (track.linked) {
+    const file = await readLinkedFile(track.linked.path);
+    if (!file) throw new Error("The file isn't in the linked folder any more. Run Rescan in Storage to update the library.");
+    return file;
+  }
   const blob = track.fileId ? await readFile(track.fileId) : undefined;
   if (!blob) throw new Error("The file is missing on this device.");
   return blob;

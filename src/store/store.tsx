@@ -3,9 +3,21 @@ import { player } from "../player/player";
 import { playSound } from "../ui/sound";
 import { progressToast, toast } from "../ui/Toast";
 import { getProfile } from "./profile";
-import { analyzeFile, audioBlob, downloadTrack, fileName, isKitFile, isSupported, parseName, saveBlob } from "./audio";
+import { analyzeFile, audioBlob, downloadTrack, extOf, fileName, isKitFile, isSupported, parseName, saveBlob } from "./audio";
 import { clearFiles, deleteFile, loadState, putFile, saveState } from "./db";
-import { chooseFolder as pickFolder, exportToFolder, folderLimit, removeAllFiles, removeFile, saveFile } from "./folder";
+import {
+  chooseFolder as pickFolder,
+  chooseLinkedFolder,
+  clearLinkedFolder,
+  exportToFolder,
+  folderLimit,
+  linkedUsable,
+  readLinkedFile,
+  removeAllFiles,
+  removeFile,
+  saveFile,
+} from "./folder";
+import { scanLinkedFolder, type LinkedFile } from "./link";
 import { dayKey, emptyState, migrate } from "./seed";
 import { playable, type Folder, type LibraryState, type Playlist, type Track } from "./types";
 import { uniqueNames, zip } from "./zip";
@@ -40,11 +52,167 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 export const ARTIST = "talk2me";
 
 function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => void, get: () => LibraryState) {
+  // one background pass over the linked folder at a time (reading BPM, key and waveform from the originals)
+  const analyzing = useRef(false);
   return useMemo(() => {
     const patchTracks = (ids: string[], patch: (t: Track) => Partial<Track>) =>
       update((s) => ({ ...s, tracks: s.tracks.map((t) => (ids.includes(t.id) ? { ...t, ...patch(t) } : t)) }));
     const bump = (n = 1) => update((s) => ({ ...s, activity: { ...s.activity, [dayKey(Date.now())]: (s.activity[dayKey(Date.now())] ?? 0) + n } }));
     const title = (id: string) => get().tracks.find((t) => t.id === id)?.title ?? "Item";
+
+    // Fits a folder scan into the library: new files become linked tracks, changed files are read again,
+    // and linked tracks whose file is gone go to the Trash (their library entry only, never the file).
+    // A file that is back on disk brings its track back from the Trash; tracks the user trashed stay there.
+    const applyLinkedScan = (files: LinkedFile[]) => {
+      const before = new Map<string, Track>();
+      for (const t of get().tracks) if (t.linked) before.set(t.linked.path, t);
+      const onDisk = new Set(files.map((f) => f.path));
+      const profile = getProfile();
+      let stats = { added: 0, changed: 0, missing: 0 };
+      update((cur) => {
+        const folders = [...cur.folders];
+        // each top-level folder in the linked folder becomes a collection ("Drums", "Loops"…)
+        const folderFor = (path: string): string | null => {
+          const slash = path.indexOf("/");
+          if (slash < 0) return null;
+          const top = path.slice(0, slash);
+          let f = folders.find((x) => x.linked === top);
+          if (!f) {
+            f = { id: uid(), name: top, createdAt: Date.now(), linked: top };
+            folders.push(f);
+          }
+          return f.id;
+        };
+        const added: Track[] = [];
+        const patches = new Map<string, Partial<Track>>();
+        let changed = 0;
+        for (const f of files) {
+          const old = before.get(f.path);
+          if (!old) {
+            const meta = parseName(f.name);
+            const ext = extOf(f.name);
+            added.push({
+              id: uid(),
+              title: meta.title,
+              artist: profile?.name || ARTIST,
+              type: "sample",
+              tags: [],
+              key: meta.key,
+              bpm: meta.bpm,
+              duration: 0,
+              format: ext === "aif" ? "AIFF" : ext.toUpperCase(),
+              size: f.size,
+              addedAt: Date.now(),
+              peaks: [],
+              folderId: folderFor(f.path),
+              starred: false,
+              trashedAt: null,
+              fileId: null,
+              linked: { path: f.path, modified: f.modified, analyzed: false },
+            });
+            continue;
+          }
+          const link = old.linked!;
+          const patch: Partial<Track> = {};
+          if (old.size !== f.size || link.modified !== f.modified) {
+            // the file changed on disk: read its length, BPM and key again
+            patch.size = f.size;
+            patch.peaks = [];
+            patch.linked = { ...link, modified: f.modified, analyzed: false, missing: false };
+            // a file that was gone and is back (perhaps edited while away) leaves the Trash again
+            if (link.missing) patch.trashedAt = null;
+            changed++;
+          } else if (link.missing) {
+            patch.trashedAt = null;
+            patch.linked = { ...link, missing: false };
+          }
+          if (Object.keys(patch).length) patches.set(old.id, patch);
+        }
+        let missing = 0;
+        for (const t of cur.tracks) {
+          if (!t.linked || onDisk.has(t.linked.path)) continue;
+          const patch: Partial<Track> = {};
+          if (!t.trashedAt) {
+            patch.trashedAt = Date.now();
+            missing++;
+          }
+          if (!t.linked.missing) patch.linked = { ...t.linked, missing: true };
+          if (Object.keys(patch).length) patches.set(t.id, { ...patches.get(t.id), ...patch });
+        }
+        stats = { added: added.length, changed, missing };
+        return {
+          ...cur,
+          folders,
+          tracks: [...added, ...cur.tracks.map((t) => (patches.has(t.id) ? { ...t, ...patches.get(t.id) } : t))],
+        };
+      });
+      return stats;
+    };
+
+    // Reads length, BPM, key and waveform for linked tracks that haven't been read yet (or changed on disk).
+    // The originals are only read; nothing is written to the linked folder. Stops when access is missing and
+    // resumes on the next call (after Allow, or on the next launch).
+    const analyzeLinked = async () => {
+      if (analyzing.current) return;
+      const pending = () => get().tracks.filter((t) => t.linked && !t.linked.analyzed && !t.linked.missing);
+      if (!pending().length || !linkedUsable()) return;
+      analyzing.current = true;
+      // "id@date" of files handled in this pass. React only shows a new state after the current step,
+      // so get() can still list a track that was just read; this keeps the pass from reading it twice.
+      const seen = new Set<string>();
+      const keyOf = (t: Track) => `${t.id}@${t.linked!.modified}`;
+      let progress: string | null = null;
+      let done = 0;
+      try {
+        while (linkedUsable()) {
+          const todo = pending().filter((t) => !seen.has(keyOf(t)));
+          const next = todo[0];
+          if (!next) break;
+          const link = next.linked!;
+          seen.add(keyOf(next));
+          const total = done + todo.length;
+          progress ??= progressToast.open("Reading BPM, key and waveform");
+          progressToast.set(progress, done / total, `${done} of ${total} · ${next.title}`);
+          let patch: Partial<Track>;
+          try {
+            const file = await readLinkedFile(link.path);
+            if (!file) {
+              patch = { trashedAt: Date.now(), linked: { ...link, missing: true } };
+            } else {
+              const analysis = await analyzeFile(file);
+              const meta = parseName(file.name);
+              const audio = playable(analysis);
+              patch = {
+                ...analysis,
+                // as with an upload: a BPM or key written in the file name wins over what the audio suggests
+                key: audio ? meta.key || analysis.key : "",
+                bpm: audio ? (meta.bpm ?? analysis.bpm) : null,
+                // keep the scanned date, so the next scan doesn't treat the file as changed
+                linked: { ...link, analyzed: true },
+              };
+            }
+          } catch {
+            // unreadable file or a codec this browser can't decode: keep the entry, don't retry it every launch
+            patch = { linked: { ...link, analyzed: true } };
+          }
+          // only touch the track if it is still there, still linked to the same version of the file
+          update((s) => ({
+            ...s,
+            tracks: s.tracks.map((t) => (t.id === next.id && t.linked?.path === link.path && t.linked.modified === link.modified ? { ...t, ...patch } : t)),
+          }));
+          done++;
+        }
+      } finally {
+        analyzing.current = false;
+        if (progress) {
+          const p = progress;
+          progressToast.set(p, 1, "Done");
+          setTimeout(() => progressToast.close(p), 800);
+        }
+        // a rescan may have added work while this pass was running
+        if (linkedUsable() && pending().length) setTimeout(() => void analyzeLinked(), 100);
+      }
+    };
 
     const actions = {
       bump,
@@ -282,9 +450,65 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
         }
       },
 
+      // Pick a folder the user already has and show its audio files in place: nothing is copied or renamed.
+      linkFolder: async () => {
+        let progress: string | null = null;
+        try {
+          // the picker must be the first await (browsers only open it straight from a click)
+          const source = await chooseLinkedFolder();
+          const { files, skipped } = await scanLinkedFolder((n) => {
+            progress ??= progressToast.open("Scanning your folder");
+            progressToast.set(progress, 0.95 * (1 - 1 / (1 + n / 1500)), `${n.toLocaleString()} audio files found…`);
+          });
+          if (progress) setTimeout(() => progressToast.close(progress!), 400);
+          progress = null;
+          const stats = applyLinkedScan(files);
+          const bytes = files.reduce((n, f) => n + f.size, 0);
+          const size = bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;
+          toast(`Linked “${source.place}”`, {
+            description:
+              `${plural(files.length, "file")} (${size}) stay where they are, no copies made.` +
+              (skipped ? ` ${plural(skipped, "archive")} skipped.` : "") +
+              (stats.missing ? ` ${plural(stats.missing, "missing file")} moved to Trash.` : ""),
+          });
+        } catch (e) {
+          if ((e as Error).name !== "AbortError") toast("Couldn't link that folder", { description: (e as Error).message, type: "error" });
+        } finally {
+          if (progress) setTimeout(() => progressToast.close(progress!), 400);
+        }
+      },
+
+      // Look through the linked folder again: new files join the library, changed ones are read again,
+      // and files that are gone leave the library (they go to the Trash; nothing on disk is touched).
+      rescanFolder: async () => {
+        let progress: string | null = null;
+        try {
+          const { files, skipped } = await scanLinkedFolder((n) => {
+            progress ??= progressToast.open("Scanning your folder");
+            progressToast.set(progress, 0.95 * (1 - 1 / (1 + n / 1500)), `${n.toLocaleString()} audio files found…`);
+          });
+          const stats = applyLinkedScan(files);
+          if (progress) setTimeout(() => progressToast.close(progress!), 400);
+          const bits = [
+            `${plural(files.length, "file")} in the folder`,
+            stats.added ? `${stats.added} new` : "",
+            stats.changed ? `${stats.changed} changed` : "",
+            stats.missing ? `${stats.missing} gone (moved to Trash)` : "",
+            skipped ? `${skipped} archive${skipped === 1 ? "" : "s"} skipped` : "",
+          ].filter(Boolean);
+          toast("Linked folder rescanned", { description: bits.join(" · ") });
+        } catch (e) {
+          toast("Couldn't rescan the folder", { description: (e as Error).message, type: "error" });
+        } finally {
+          if (progress) setTimeout(() => progressToast.close(progress!), 400);
+        }
+      },
+
+      analyzeLinked,
+
       reset: async () => {
         player.forget(get().tracks.map((t) => t.id));
-        await Promise.all([clearFiles(), removeAllFiles()]).catch(() => undefined);
+        await Promise.all([clearFiles(), removeAllFiles(), clearLinkedFolder()]).catch(() => undefined);
         update(() => emptyState());
         toast("Library cleared");
       },

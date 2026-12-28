@@ -98,8 +98,10 @@ export function Sidebar({ route, className, onNavigate }: { route: Route; classN
 
   const hover = useState<string | null>(null);
   const live = state.tracks.filter((t) => !t.trashedAt);
-  const { folder } = useFolder();
-  const used = state.tracks.reduce((sum, t) => sum + t.size, 0);
+  const { folder, source } = useFolder();
+  // copies stash keeps count against its limit; linked files stay in the user's own folder
+  const used = state.tracks.reduce((sum, t) => sum + (t.fileId ? t.size : 0), 0);
+  const linkedSize = state.tracks.reduce((sum, t) => sum + (t.linked && !t.linked.missing ? t.size : 0), 0);
   // with a folder on the computer the user's own limit is the capacity; otherwise what the browser allows
   const capacity = folder?.limit ?? quota ?? 50e9;
 
@@ -179,15 +181,15 @@ export function Sidebar({ route, className, onNavigate }: { route: Route; classN
         type="button"
         onClick={() => dialog({ kind: "storage" })}
         className="flex shrink-0 items-center gap-3.5 rounded-lg border border-line px-3.5 py-3 text-left transition-colors hover:bg-surface"
-        title={folder ? `Saved in ${folder.place}` : "Space stash may use inside this browser"}
+        title={folder ? `Saved in ${folder.place}` : source ? `Linked from ${source.place}` : "Space stash may use inside this browser"}
       >
         {folder ? <FolderIcon size="1.75rem" weight="light" className="shrink-0" /> : <CloudIcon size="1.75rem" weight="light" className="shrink-0" />}
         <span className="min-w-0 flex-1">
           <span className="block text-base">Storage</span>
           <span className="block truncate text-sm text-fg-muted">
-            {formatBytes(used)} of {formatBytes(capacity)}
+            {!folder && source ? `${formatBytes(linkedSize)} linked in place` : `${formatBytes(used)} of ${formatBytes(capacity)}`}
           </span>
-          <ProgressBar value={Math.max(Math.min(used / capacity, 1), 0.02)} max={1} label="Storage used" className="mt-1.5" />
+          {(!source || folder) && <ProgressBar value={Math.max(Math.min(used / capacity, 1), 0.02)} max={1} label="Storage used" className="mt-1.5" />}
         </span>
       </button>
       <p aria-label="Made with love in Italy by talk2me" className="-mt-1.5 shrink-0 text-center text-2xs text-fg-subtle">
