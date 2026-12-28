@@ -187,7 +187,7 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
             }
             let sf = f.subfolders?.find((x) => x.name === sub);
             if (!sf) {
-              sf = { id: uid(), name: sub, createdAt: Date.now(), linked: sub, parentId: f.id };
+              sf = { id: uid(), name: sub, createdAt: Date.now(), linked: top, parentId: f.id };
               (f.subfolders = f.subfolders ?? []).push(sf);
             }
             return sf.id;
@@ -201,25 +201,25 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
           if (!old) {
             const meta = parseName(f.name);
             const ext = extOf(f.name);
-            added.push({
-              id: uid(),
-              title: meta.title,
-              artist: profile?.name || ARTIST,
-              type: "sample",
-              tags: [],
-              key: meta.key,
-              bpm: meta.bpm,
-              duration: 0,
-              format: ext === "aif" ? "AIFF" : ext.toUpperCase(),
-              size: f.size,
-              addedAt: Date.now(),
-              peaks: [],
-              folderId: folderFor(f.path),
-              starred: false,
-              trashedAt: null,
-              fileId: null,
-              linked: { path: f.path, modified: f.modified, analyzed: false },
-            });
+              added.push({
+                id: uid(),
+                title: meta.title,
+                artist: profile?.name || ARTIST,
+                type: "sample",
+                tags: [],
+                key: meta.key,
+                bpm: meta.bpm,
+                duration: 0,
+                format: ext === "aif" ? "AIFF" : ext.toUpperCase(),
+                size: f.size,
+                addedAt: Date.now(),
+                peaks: [],
+                folderId: folderFor(f.path),
+                starred: false,
+                trashedAt: null,
+                fileId: null,
+                linked: { path: f.path, modified: f.modified, analyzed: false },
+              });
             continue;
           }
           const link = old.linked!;

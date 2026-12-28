@@ -54,7 +54,8 @@ export function viewFor(
 
   switch (route.name) {
     case "packs": {
-      const packs = live.filter((t) => t.type === "pack");
+      const packFolderIds = new Set(state.folders.filter((f) => f.pack).map((f) => f.id));
+      const packs = live.filter((t) => t.type === "pack" || (t.folderId && packFolderIds.has(t.folderId)));
       const index = Math.max(0, packs.findIndex((p) => p.id === ui.selectedId));
       return {
         key: "packs",
