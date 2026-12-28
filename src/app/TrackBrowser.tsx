@@ -13,6 +13,7 @@ import {
   BoxIcon,
   PlayIcon,
   PlusIcon,
+  PenIcon,
   GridIcon,
   StarIcon,
   TrashIcon,
@@ -544,6 +545,7 @@ export function TrackBrowser({
         },
         { id: "download", label: "Download", icon: <DownloadIcon />, onClick: () => actions.download(selected) },
         { id: "trash", label: "Trash", icon: <TrashIcon />, onClick: () => (actions.trash(selected), setChecked(new Set())) },
+        { id: "bulkEdit", label: "Edit metadata…", icon: <PenIcon />, onClick: () => dialog({ kind: "bulkEdit", ids: selected }) },
       ];
 
   return (

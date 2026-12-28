@@ -92,6 +92,7 @@ export function Sidebar({ route, className, onNavigate }: { route: Route; classN
   const { state, actions } = useStore();
   const dialog = useDialog();
   const [quota, setQuota] = useState<number | null>(null);
+  const [expandedFolders, _setExpandedFolders] = useState<Set<string>>(new Set());
   useEffect(() => {
     navigator.storage?.estimate().then((e) => setQuota(e.quota ?? null)).catch(() => setQuota(null));
   }, []);
@@ -115,17 +116,37 @@ export function Sidebar({ route, className, onNavigate }: { route: Route; classN
     { label: "All Tracks", count: live.filter((t) => t.type === "track").length, icon: <ListIcon />, to: { name: "library" }, noActive: true },
     ...state.folders
       .filter((f) => !f.pack && !f.parentId)
-      .map((f) => ({
-      label: f.name,
-      count: live.filter((t) => t.folderId === f.id).length,
-      icon: <FolderIcon />,
-      to: { name: "folder", id: f.id } as Route,
-      onDrop: (ids: string[]) => actions.move(ids, f.id),
-      menu: [
-        { label: "Rename…", icon: <PenIcon size="1rem" />, onSelect: () => dialog({ kind: "name", title: "Rename folder", label: "Name", initial: f.name, submit: "Save", onSubmit: (name) => actions.updateFolder(f.id, { name }) }) },
-        { label: "Delete folder…", icon: <TrashIcon size="1rem" />, danger: true, onSelect: () => dialog({ kind: "confirm", title: `Delete “${f.name}”?`, description: "The folder goes away; its items stay in your Library.", confirm: "Delete folder", danger: true, onConfirm: () => actions.deleteFolder(f.id) }) },
-      ] satisfies MenuEntry[],
-    })),
+      .map((f) => {
+        const isExpanded = expandedFolders.has(f.id);
+        return {
+        label: f.name,
+        count: live.filter((t) => t.folderId === f.id).length + (isExpanded ? live.filter((t) => t.folderId && t.folderId.startsWith(f.id + "/")).length : 0),
+        icon: <FolderIcon />,
+        to: { name: "folder", id: f.id } as Route,
+        onDrop: (ids: string[]) => actions.move(ids, f.id),
+        menu: [
+          { label: "Rename…", icon: <PenIcon size="1rem" />, onSelect: () => dialog({ kind: "name", title: "Rename folder", label: "Name", initial: f.name, submit: "Save", onSubmit: (name) => actions.updateFolder(f.id, { name }) }) },
+          { label: "Delete folder…", icon: <TrashIcon size="1rem" />, danger: true, onSelect: () => dialog({ kind: "confirm", title: `Delete “${f.name}”?`, description: "The folder goes away; its items stay in your Library.", confirm: "Delete folder", danger: true, onConfirm: () => actions.deleteFolder(f.id) }) },
+        ] satisfies MenuEntry[],
+        };
+      }),
+    ...state.folders
+      .filter((f) => !f.pack && f.parentId)
+      .map((f) => {
+        const parent = state.folders.find((pf) => pf.id === f.parentId);
+        const label = parent ? `${parent.name}/${f.name}` : f.name;
+        return {
+        label,
+        count: live.filter((t) => t.folderId === f.id).length,
+        icon: <FolderIcon />,
+        to: { name: "folder", id: f.id } as Route,
+        onDrop: (ids: string[]) => actions.move(ids, f.id),
+        menu: [
+          { label: "Rename…", icon: <PenIcon size="1rem" />, onSelect: () => dialog({ kind: "name", title: "Rename folder", label: "Name", initial: f.name, submit: "Save", onSubmit: (name) => actions.updateFolder(f.id, { name }) }) },
+          { label: "Delete folder…", icon: <TrashIcon size="1rem" />, danger: true, onSelect: () => dialog({ kind: "confirm", title: `Delete “${f.name}”?`, description: "The folder goes away; its items stay in your Library.", confirm: "Delete folder", danger: true, onConfirm: () => actions.deleteFolder(f.id) }) },
+        ] satisfies MenuEntry[],
+        };
+      }),
   ];
   const playlists: Item[] = state.playlists.map((p) => ({
     label: p.name,

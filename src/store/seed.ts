@@ -1,7 +1,7 @@
 import type { LibraryState } from "./types";
 
 // A brand-new library: nothing in it until the user uploads.
-export const emptyState = (): LibraryState => ({ version: 2, tracks: [], folders: [], playlists: [], activity: {} });
+export const emptyState = (): LibraryState => ({ version: 2, tracks: [], folders: [], playlists: [], activity: {}, lowRamMode: false });
 
 // v1 libraries came with demo content: keep only what the user uploaded or created.
 const DEMO_FOLDERS = ["f1", "f2", "f3", "f4", "f5"];

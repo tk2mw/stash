@@ -49,7 +49,7 @@ export async function shrinkImage(file: Blob, max = 1024): Promise<Blob> {
   }
 }
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
-export const ARTIST = "talk2me";
+export const ARTIST = "Unknown";
 
 function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => void, get: () => LibraryState) {
   // one background pass over the linked folder at a time (reading BPM, key and waveform from the originals)
@@ -74,16 +74,124 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
       update((cur) => {
         const folders = [...cur.folders];
         // each top-level folder in the linked folder becomes a collection ("Drums", "Loops"…)
+        // subfolders under it are nested collections using parentId (e.g. "Drums/808s")
+        // folders with .nfo files get auto-detected pack metadata
+        const parseNfoFile = async (content: string) => {
+          try {
+            const lines = content.split(/\r?\n/);
+            const metadata: { [key: string]: string } = {};
+            
+            for (const line of lines) {
+              const trimmed = line.trim();
+              if (!trimmed || trimmed.startsWith('//')) continue;
+              
+              const colonIndex = trimmed.indexOf(':');
+              if (colonIndex > 0) {
+                const key = trimmed.substring(0, colonIndex).toLowerCase().trim();
+                const value = trimmed.substring(colonIndex + 1).trim();
+                if (key && value) {
+                  metadata[key] = value;
+                }
+              }
+            }
+            
+            return metadata;
+          } catch (e) {
+            console.error('Error parsing .nfo file:', e);
+            return null;
+          }
+        };
+        
+        const readFolderNfoFile = async (dir: FileSystemDirectoryHandle): Promise<{ kind?: string; genre?: string; bpm?: number }> => {
+          try {
+            for await (const entry of dir.values()) {
+              if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.nfo')) {
+                try {
+                  const file = await entry.getFile();
+                  const content = await file.text();
+                  const metadata = await parseNfoFile(content);
+                  
+                  if (metadata) {
+                    return {
+                      kind: metadata.kind || metadata.genre || undefined,
+                      genre: metadata.genre || undefined,
+                      bpm: metadata.bpm ? parseFloat(metadata.bpm) : undefined,
+                    };
+                  }
+                } catch (e) {
+                  console.error(`Error reading .nfo file in folder ${dir.name}:`, e);
+                }
+              }
+            }
+          } catch (e) {
+            console.error(`Error reading folder contents for .nfo file detection:`, e);
+          }
+          return {};
+        };
+        
         const folderFor = (path: string): string | null => {
           const slash = path.indexOf("/");
           if (slash < 0) return null;
           const top = path.slice(0, slash);
-          let f = folders.find((x) => x.linked === top);
-          if (!f) {
-            f = { id: uid(), name: top, createdAt: Date.now(), linked: top };
-            folders.push(f);
+          // check if there's a second level (e.g. "FL Drums/808s/Kick.wav")
+          const secondSlash = path.indexOf("/", slash + 1);
+          if (secondSlash < 0) {
+            // single level: "FL Drums/Kick.wav" → collection "FL Drums"
+            let f = folders.find((x) => x.linked === top);
+            if (!f) {
+              // ensure a folder exists before doing async nfo read
+              f = { id: uid(), name: top, createdAt: Date.now(), linked: top };
+              folders.push(f);
+              // Check for .nfo file to get pack metadata (fire-and-forget)
+              const root = linkedUsable();
+              if (root) {
+                const folderRef: Folder = f;
+                (async () => {
+                  for await (const entry of root.values()) {
+                    if (entry.kind === 'directory' && entry.name === top) {
+                      const dir = entry as FileSystemDirectoryHandle;
+                      const nfoData = await readFolderNfoFile(dir);
+                      if (nfoData) {
+                        update((s) => ({ ...s, folders: s.folders.map((x) => x.id === folderRef.id ? { ...folderRef, pack: { kind: nfoData.kind || folderRef.name } } : x) }));
+                      }
+                    }
+                  }
+                })();
+              }
+            }
+            return f.id;
+          } else {
+            // nested: "FL Drums/808s/Kick.wav" → collection "FL Drums" with sub "808s"
+            const sub = path.slice(slash + 1, secondSlash);
+            let f = folders.find((x) => x.linked === top && !x.parentId);
+            if (!f) {
+              // ensure a folder exists before doing async nfo read
+              f = { id: uid(), name: top, createdAt: Date.now(), linked: top };
+              folders.push(f);
+              // Check for .nfo file to get pack metadata (fire-and-forget)
+              const root = linkedUsable();
+              if (root) {
+                const folderRef: Folder = f;
+                (async () => {
+                  for await (const entry of root.values()) {
+                    if (entry.kind === 'directory' && entry.name === top) {
+                      const dir = entry as FileSystemDirectoryHandle;
+                      const nfoData = await readFolderNfoFile(dir);
+                      if (nfoData) {
+                        update((s) => ({ ...s, folders: s.folders.map((x) => x.id === folderRef.id ? { ...folderRef, pack: { kind: nfoData.kind || folderRef.name } } : x) }));
+                      }
+                    }
+                  }
+                })();
+              }
+            }
+            let sf = f.subfolders?.find((x) => x.name === sub);
+            if (!sf) {
+              sf = { id: uid(), name: sub, createdAt: Date.now(), linked: sub, parentId: f.id };
+              (f.subfolders = f.subfolders ?? []).push(sf);
+            }
+            return sf.id;
           }
-          return f.id;
         };
         const added: Track[] = [];
         const patches = new Map<string, Partial<Track>>();
@@ -242,6 +350,15 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
       bump,
 
       updateTrack: (id: string, patch: Partial<Track>) => patchTracks([id], () => patch),
+      updateTracks: (ids: string[], patch: Partial<Track>) => {
+        return update((s) => ({
+          ...s,
+          tracks: s.tracks.map((t) => {
+            if (ids.includes(t.id)) return { ...t, ...patch };
+            return t;
+          })
+        }));
+      },
       setStarred: (ids: string[], starred: boolean) => {
         patchTracks(ids, () => ({ starred }));
         if (ids.length > 1) toast(starred ? `Starred ${plural(ids.length, "item")}` : `Unstarred ${plural(ids.length, "item")}`);
@@ -470,7 +587,8 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
           // closing the picker isn't an error
           if ((e as Error).name !== "AbortError") toast("Couldn't use that folder", { description: (e as Error).message, type: "error" });
         } finally {
-          if (progress) setTimeout(() => progressToast.close(progress!), 600);
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 600);
         }
       },
 
@@ -484,7 +602,8 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
             progress ??= progressToast.open("Scanning your folder");
             progressToast.set(progress, 0.95 * (1 - 1 / (1 + n / 1500)), `${n.toLocaleString()} audio files found…`);
           });
-          if (progress) setTimeout(() => progressToast.close(progress!), 400);
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 400);
           progress = null;
           const stats = applyLinkedScan(files);
           const bytes = files.reduce((n, f) => n + f.size, 0);
@@ -498,7 +617,8 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
         } catch (e) {
           if ((e as Error).name !== "AbortError") toast("Couldn't link that folder", { description: (e as Error).message, type: "error" });
         } finally {
-          if (progress) setTimeout(() => progressToast.close(progress!), 400);
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 400);
         }
       },
 
@@ -507,16 +627,15 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
       rescanFolder: async () => {
         let progress: string | null = null;
         try {
-          // After a restart the computer may have forgotten the OK to the folder: ask for it again.
-          // The picker must be the first thing this click does (it only counts right after a click),
-          // so it comes before any other await. It is read-only: nothing in the folder is touched.
           if (!linkedUsable()) await chooseLinkedFolder();
           const { files, skipped } = await scanLinkedFolder((n) => {
             progress ??= progressToast.open("Scanning your folder");
             progressToast.set(progress, 0.95 * (1 - 1 / (1 + n / 1500)), `${n.toLocaleString()} audio files found…`);
           });
           const stats = applyLinkedScan(files);
-          if (progress) setTimeout(() => progressToast.close(progress!), 400);
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 400);
+          update((s) => ({ ...s, lastScanTimestamp: Date.now() }));
           const bits = [
             `${plural(files.length, "file")} in the folder`,
             stats.added ? `${stats.added} new` : "",
@@ -528,7 +647,36 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
         } catch (e) {
           if ((e as Error).name !== "AbortError") toast("Couldn't rescan the folder", { description: (e as Error).message, type: "error" });
         } finally {
-          if (progress) setTimeout(() => progressToast.close(progress!), 400);
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 400);
+        }
+      },
+
+      refreshFolder: async () => {
+        let progress: string | null = null;
+        try {
+          if (!linkedUsable()) await chooseLinkedFolder();
+          const batchSize = get().lowRamMode ? 200 : 500;
+          const lastScan = get().lastScanTimestamp ?? 0;
+          const { files, skipped } = await scanLinkedFolder((_n) => {
+          }, batchSize);
+          const newOrModified = files.filter(f => f.modified > lastScan);
+          const stats = applyLinkedScan(newOrModified);
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 400);
+          update((s) => ({ ...s, lastScanTimestamp: Date.now() }));
+          const bits = [
+            `${plural(newOrModified.length, "new or changed file")} found`,
+            stats.added ? `${stats.added} added` : "",
+            stats.changed ? `${stats.changed} updated` : "",
+            skipped ? `${skipped} archive${skipped === 1 ? "" : "s"} skipped` : "",
+          ].filter(Boolean);
+          toast("Linked folder refreshed", { description: bits.join(" · ") });
+        } catch (e) {
+          if ((e as Error).name !== "AbortError") toast("Couldn't refresh the folder", { description: (e as Error).message, type: "error" });
+        } finally {
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 400);
         }
       },
 

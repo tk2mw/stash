@@ -36,7 +36,7 @@ export type Linked = { path: string; modified: number; analyzed?: boolean; missi
 // `pack` makes the folder a pack made in stash (drum kit, loop kit…): it lives under Packs and exports as a ZIP.
 // `parentId` makes it a subfolder (inside a pack: 808s, Snares…); see store/tree.ts.
 // `linked` marks a collection made from a top-level folder inside the linked folder (its folder name).
-export type Folder = { id: string; name: string; createdAt: number; coverId?: string | null; pack?: { kind: string }; parentId?: string; linked?: string };
+export type Folder = { id: string; name: string; createdAt: number; coverId?: string | null; pack?: { kind: string }; parentId?: string; linked?: string; subfolders?: Folder[] };
 
 export type Playlist = { id: string; name: string; icon: "waveform" | "folder"; trackIds: string[]; createdAt: number; coverId?: string | null };
 
@@ -46,4 +46,6 @@ export type LibraryState = {
   folders: Folder[];
   playlists: Playlist[];
   activity: Record<string, number>; // "YYYY-MM-DD" -> uploads + plays
+  lastScanTimestamp?: number;
+  lowRamMode?: boolean;
 };
