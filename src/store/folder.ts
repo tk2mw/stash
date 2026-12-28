@@ -219,6 +219,25 @@ export async function allowFolder() {
   if (state.source) set({ sourceAccess: await state.source.handle.requestPermission({ mode: "read" }) });
 }
 
+// A linked folder's OK is remembered for one session; asking again can't be done silently (this is a
+// desktop app, not a website), so "allow" falls back to the read-only picker: pick the folder again,
+// nothing in it is copied, renamed or deleted.
+export async function allowLinkedFolder() {
+  if (!state.source) return;
+  try {
+    const p = await state.source.handle.requestPermission({ mode: "read" });
+    set({ sourceAccess: p });
+    if (p === "granted") return;
+  } catch {
+    // asking silently isn't supported here; the picker below always works
+  }
+  try {
+    await chooseLinkedFolder();
+  } catch (e) {
+    if ((e as Error).name !== "AbortError") throw e; // closing the picker isn't an error
+  }
+}
+
 export async function setFolderLimit(limit: number) {
   if (!state.folder) return;
   const folder = { ...state.folder, limit };

@@ -55,8 +55,10 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
   // one background pass over the linked folder at a time (reading BPM, key and waveform from the originals)
   const analyzing = useRef(false);
   return useMemo(() => {
-    const patchTracks = (ids: string[], patch: (t: Track) => Partial<Track>) =>
-      update((s) => ({ ...s, tracks: s.tracks.map((t) => (ids.includes(t.id) ? { ...t, ...patch(t) } : t)) }));
+    const patchTracks = (ids: string[], patch: (t: Track) => Partial<Track>) => {
+      const set = new Set(ids); // a selection can be thousands of tracks; a set keeps the pass linear
+      return update((s) => ({ ...s, tracks: s.tracks.map((t) => (set.has(t.id) ? { ...t, ...patch(t) } : t)) }));
+    };
     const bump = (n = 1) => update((s) => ({ ...s, activity: { ...s.activity, [dayKey(Date.now())]: (s.activity[dayKey(Date.now())] ?? 0) + n } }));
     const title = (id: string) => get().tracks.find((t) => t.id === id)?.title ?? "Item";
 
@@ -150,29 +152,43 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
     };
 
     // Reads length, BPM, key and waveform for linked tracks that haven't been read yet (or changed on disk).
-    // The originals are only read; nothing is written to the linked folder. Stops when access is missing and
-    // resumes on the next call (after Allow, or on the next launch).
+    // The originals are only read; nothing is written to the linked folder. One file at a time, the page gets
+    // the CPU back between files, and results are written to the library in batches, so a folder with tens of
+    // thousands of files stays readable while the pass runs. Stops when access is missing, resumes on the
+    // next call (after Allow, or on the next launch).
     const analyzeLinked = async () => {
       if (analyzing.current) return;
-      const pending = () => get().tracks.filter((t) => t.linked && !t.linked.analyzed && !t.linked.missing);
-      if (!pending().length || !linkedUsable()) return;
+      if (!linkedUsable()) return;
+      // snapshot of the work; a rescan can add or change entries while this pass runs
+      const queue = get().tracks.filter((t) => t.linked && !t.linked.analyzed && !t.linked.missing);
+      if (!queue.length) return;
       analyzing.current = true;
-      // "id@date" of files handled in this pass. React only shows a new state after the current step,
-      // so get() can still list a track that was just read; this keeps the pass from reading it twice.
-      const seen = new Set<string>();
-      const keyOf = (t: Track) => `${t.id}@${t.linked!.modified}`;
-      let progress: string | null = null;
+      const patches = new Map<string, { path: string; modified: number; patch: Partial<Track> }>();
+      const flush = () => {
+        if (!patches.size) return;
+        // snapshot the batch before clearing: the updater below runs later, when React commits,
+        // and must read the data it was handed, not a live map that keeps changing underneath it
+        const byId = new Map(patches);
+        patches.clear();
+        update((s) => ({
+          ...s,
+          tracks: s.tracks.map((t) => {
+            const rec = byId.get(t.id);
+            if (!rec) return t;
+            // only touch the track if it is still there, still linked to the same version of the file
+            const cur = t.linked;
+            if (cur && (cur.path !== rec.path || cur.modified !== rec.modified)) return t;
+            return { ...t, ...rec.patch };
+          }),
+        }));
+      };
+      let progress = progressToast.open("Reading BPM, key and waveform");
       let done = 0;
+      const total = queue.length;
       try {
-        while (linkedUsable()) {
-          const todo = pending().filter((t) => !seen.has(keyOf(t)));
-          const next = todo[0];
-          if (!next) break;
-          const link = next.linked!;
-          seen.add(keyOf(next));
-          const total = done + todo.length;
-          progress ??= progressToast.open("Reading BPM, key and waveform");
-          progressToast.set(progress, done / total, `${done} of ${total} · ${next.title}`);
+        for (const t of queue) {
+          if (!linkedUsable()) break; // access lost: the pass picks up again after Allow
+          const link = t.linked!;
           let patch: Partial<Track>;
           try {
             const file = await readLinkedFile(link.path);
@@ -195,22 +211,30 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
             // unreadable file or a codec this browser can't decode: keep the entry, don't retry it every launch
             patch = { linked: { ...link, analyzed: true } };
           }
-          // only touch the track if it is still there, still linked to the same version of the file
-          update((s) => ({
-            ...s,
-            tracks: s.tracks.map((t) => (t.id === next.id && t.linked?.path === link.path && t.linked.modified === link.modified ? { ...t, ...patch } : t)),
-          }));
           done++;
+          patches.set(t.id, { path: link.path, modified: link.modified, patch });
+          if (done % 25 === 0 || done === total) {
+            flush();
+            progressToast.set(progress, done / total, `${done} of ${total} · ${t.title}`);
+            // don't rely on the debounced library save mid-pass: checkpoint progress every 500 files
+            // (the state being saved is at most one batch old; the finally below saves the rest)
+            if (done % 500 === 0) void saveState(get()).catch(() => undefined);
+          }
+          // let the page breathe between files (scroll, typing, other tabs)
+          await new Promise((r) => setTimeout(r, 0));
         }
+        flush();
       } finally {
         analyzing.current = false;
-        if (progress) {
-          const p = progress;
-          progressToast.set(p, 1, "Done");
-          setTimeout(() => progressToast.close(p), 800);
-        }
+        progressToast.set(progress, 1, "Done");
+        setTimeout(() => progressToast.close(progress), 800);
+        // keep what this pass read: the debounced save may still be waiting out its ten-second
+        // window, and the last flush is not in get() until React has committed — give it two ticks
+        await new Promise((r) => setTimeout(r, 0));
+        await new Promise((r) => setTimeout(r, 0));
+        void saveState(get()).catch(() => undefined);
         // a rescan may have added work while this pass was running
-        if (linkedUsable() && pending().length) setTimeout(() => void analyzeLinked(), 100);
+        if (linkedUsable() && get().tracks.some((t) => t.linked && !t.linked.analyzed && !t.linked.missing)) setTimeout(() => void analyzeLinked(), 100);
       }
     };
 
@@ -483,6 +507,10 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
       rescanFolder: async () => {
         let progress: string | null = null;
         try {
+          // After a restart the computer may have forgotten the OK to the folder: ask for it again.
+          // The picker must be the first thing this click does (it only counts right after a click),
+          // so it comes before any other await. It is read-only: nothing in the folder is touched.
+          if (!linkedUsable()) await chooseLinkedFolder();
           const { files, skipped } = await scanLinkedFolder((n) => {
             progress ??= progressToast.open("Scanning your folder");
             progressToast.set(progress, 0.95 * (1 - 1 / (1 + n / 1500)), `${n.toLocaleString()} audio files found…`);
@@ -498,7 +526,7 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
           ].filter(Boolean);
           toast("Linked folder rescanned", { description: bits.join(" · ") });
         } catch (e) {
-          toast("Couldn't rescan the folder", { description: (e as Error).message, type: "error" });
+          if ((e as Error).name !== "AbortError") toast("Couldn't rescan the folder", { description: (e as Error).message, type: "error" });
         } finally {
           if (progress) setTimeout(() => progressToast.close(progress!), 400);
         }
@@ -553,19 +581,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       });
   }, []);
 
-  // save a moment after the last change
+  // save a moment after the last change; while changes keep coming in (a long background analysis of a
+  // linked folder), at most once every ten seconds — the whole library goes to disk, not every batch
+  const lastSave = useRef(0);
   useEffect(() => {
     if (!state) return;
     if (fromOtherTab.current) {
       fromOtherTab.current = false; // that tab already saved and sent it
       return;
     }
+    const wait = Math.max(250, 10_000 - (Date.now() - lastSave.current));
     const t = setTimeout(() => {
-      if (persist.current)
+      if (persist.current) {
+        lastSave.current = Date.now();
         saveState(state)
           .then(() => channel.current?.postMessage(state))
           .catch(() => toast("Couldn't save your last changes", { description: "Storage may be full.", type: "error" }));
-    }, 250);
+      }
+    }, wait);
     return () => clearTimeout(t);
   }, [state]);
 

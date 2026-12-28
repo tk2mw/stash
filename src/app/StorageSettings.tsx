@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import { allowFolder, setFolderLimit, useFolder } from "../store/folder";
+import { allowFolder, allowLinkedFolder, setFolderLimit, useFolder } from "../store/folder";
 import { useStore } from "../store/store";
 import { Button } from "../ui/Button";
 import { FolderIcon, FolderOpenIcon } from "../ui/icons";
@@ -57,12 +57,12 @@ export function StorageSettings() {
               {!source
                 ? "Use a folder you already have: stash reads its audio files where they are, and never copies, renames or deletes them."
                 : sourceAccess !== "granted"
-                  ? "stash needs your OK to read it again."
+                  ? "stash needs your OK to read it again — Allow picks the folder again (read-only)."
                   : `${files(linked.length)} · ${formatBytes(linkedSize)} stay in this folder${reading ? " · reading BPM and key in the background" : ""}.`}
             </p>
           </div>
           {source && sourceAccess !== "granted" && (
-            <Button onClick={allowFolder} className="h-8 px-3.5 text-sm">
+            <Button onClick={allowLinkedFolder} className="h-8 px-3.5 text-sm">
               Allow
             </Button>
           )}

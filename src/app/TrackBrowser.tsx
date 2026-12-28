@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent, type ReactNode } from "react";
 import { AnimatePresence, LayoutGroup, motion } from "motion/react";
 import {
   UndoIcon,
@@ -25,7 +25,7 @@ import { useStore } from "../store/store";
 import { descendants } from "../store/tree";
 import { playable, type Folder, type ItemType, type Track } from "../store/types";
 import { Chip, Tag } from "../ui/Chip";
-import { IconButton } from "../ui/Button";
+import { Button, IconButton } from "../ui/Button";
 import { Checkbox } from "../ui/Checkbox";
 import { Cover } from "../ui/Cover";
 import { ExpandableActionBar, type ExpandableActionBarItem } from "../ui/ExpandableActionBar";
@@ -43,6 +43,13 @@ import { folderMenu, useTrackActions } from "./trackActions";
 
 export const formatTime = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 const spring = motionSpring.smooth;
+
+// list views bigger than this window: only the rows near the viewport are in the DOM
+const VIRTUAL_LIMIT = 300;
+// rows kept above and below the visible window
+const VIRTUAL_OVERSCAN = 8;
+// grid views render the cards in batches of this many, with a "show more" button for the rest
+const GRID_STEP = 240;
 
 const typeFilters: { label: string; value: ItemType | "all" }[] = [
   { label: "All", value: "all" },
@@ -123,41 +130,34 @@ type RowProps = {
   onCheck: (checked: boolean) => void;
   activeTags: string[];
   onTag: (tag: string) => void;
+  // huge windowed lists render rows without motion: no layout animation, no exit — the list is too big for it
+  plain?: boolean;
 };
 
 // Columns grow with the list's own width (container queries), not the viewport.
 const rowCols =
   "grid-cols-[1.75rem_2.5rem_minmax(0,1fr)_2.75rem_2rem] @min-[35rem]:grid-cols-[1.25rem_1.75rem_2.5rem_minmax(0,1fr)_4.5rem_3rem_3rem_2rem] @min-[47.5rem]:grid-cols-[1.25rem_1.75rem_2.5rem_minmax(0,1fr)_minmax(8.75rem,12.5rem)_5rem_3.25rem_3.25rem_2rem]";
 
-function TrackRow({ track, index, active, playing, checked, compact, actions, dragIds, hovered, onHover, onSelect, onPlay, onStar, onCheck, activeTags, onTag }: RowProps) {
+// fixed row heights: the windowed list measures with these (Tailwind's h-11 / h-[3.375rem])
+export const rowHeights = { compact: 44, roomy: 54 } as const;
+
+function TrackRow({ track, index, active, playing, checked, compact, actions, dragIds, hovered, onHover, onSelect, onPlay, onStar, onCheck, activeTags, onTag, plain }: RowProps) {
   const stop = (e: MouseEvent) => e.stopPropagation();
-  return (
-    <ContextMenuArea
-      items={actions}
-      render={
-        <motion.li
-          layout="position"
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0, transition: { ...spring, delay: Math.min(index, 14) * 0.025 } }}
-          exit={{ opacity: 0, x: -16, transition: { duration: 0.15 } }}
-          transition={spring}
-          draggable
-          onDragStartCapture={(e: DragEvent) => startTrackDrag(e, dragIds())}
-          onClick={onSelect}
-          onDoubleClick={onPlay}
-          onMouseEnter={onHover}
-          data-sound-hover
-          className={cx("group relative isolate grid cursor-pointer items-center gap-x-3 rounded-md px-3 @min-[47.5rem]:gap-x-4", rowCols, compact ? "h-11" : "h-[3.375rem]")}
-        />
-      }
-    >
-      {/* one hover highlight glides between rows; the selected row has its own */}
-      <AnimatePresence>
-        {hovered && !active && (
-          <motion.span layoutId="row-hover" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={motionSpring.glide} className="absolute inset-0 -z-10 rounded-md bg-surface/60" />
-        )}
-      </AnimatePresence>
-      {active && <motion.span layoutId="row-active" transition={motionSpring.glide} className="absolute inset-0 -z-10 rounded-md bg-surface" />}
+  const rowCls = cx("group relative isolate grid cursor-pointer items-center gap-x-3 rounded-md px-3 @min-[47.5rem]:gap-x-4", rowCols, compact ? "h-11" : "h-[3.375rem]");
+  // one hover highlight glides between rows; the selected row has its own. In a windowed list there is no
+  // motion: the highlight is a plain background, it just appears and disappears.
+  const hoverGlow = hovered && !active ? (
+    plain ? (
+      <span aria-hidden className="absolute inset-0 -z-10 rounded-md bg-surface/60" />
+    ) : (
+      <motion.span layoutId="row-hover" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={motionSpring.glide} className="absolute inset-0 -z-10 rounded-md bg-surface/60" />
+    )
+  ) : null;
+  const activeGlow = active ? (
+    plain ? <span aria-hidden className="absolute inset-0 -z-10 rounded-md bg-surface" /> : <motion.span layoutId="row-active" transition={motionSpring.glide} className="absolute inset-0 -z-10 rounded-md bg-surface" />
+  ) : null;
+  const cells = (
+    <>
       <span onClick={stop} className="hidden @min-[35rem]:block">
         <Checkbox checked={checked} onChange={onCheck} label={`Select ${track.title}`} />
       </span>
@@ -215,6 +215,52 @@ function TrackRow({ track, index, active, playing, checked, compact, actions, dr
           <DotsIcon size="1.25rem" weight="bold" />
         </MenuButton>
       </span>
+    </>
+  );
+  if (plain)
+    return (
+      <ContextMenuArea
+        items={actions}
+        render={
+          <li
+            draggable
+            onDragStartCapture={(e: DragEvent) => startTrackDrag(e, dragIds())}
+            onClick={onSelect}
+            onDoubleClick={onPlay}
+            onMouseEnter={onHover}
+            data-sound-hover
+            className={rowCls}
+          />
+        }
+      >
+        {hoverGlow}
+        {activeGlow}
+        {cells}
+      </ContextMenuArea>
+    );
+  return (
+    <ContextMenuArea
+      items={actions}
+      render={
+        <motion.li
+          layout="position"
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0, transition: { ...spring, delay: Math.min(index, 14) * 0.025 } }}
+          exit={{ opacity: 0, x: -16, transition: { duration: 0.15 } }}
+          transition={spring}
+          draggable
+          onDragStartCapture={(e: DragEvent) => startTrackDrag(e, dragIds())}
+          onClick={onSelect}
+          onDoubleClick={onPlay}
+          onMouseEnter={onHover}
+          data-sound-hover
+          className={rowCls}
+        />
+      }
+    >
+      <AnimatePresence>{hoverGlow}</AnimatePresence>
+      {activeGlow}
+      {cells}
     </ContextMenuArea>
   );
 }
@@ -335,7 +381,15 @@ export function TrackBrowser({
   const [keys, setKeys] = useState<string[]>([]);
   const [tags, setTags] = useState<string[]>([]);
 
-  const bpmOptions = bpmRanges.map((r) => ({ ...r, count: items.filter((t) => t.bpm !== null && t.bpm >= r.min && t.bpm <= r.max).length }));
+  // one pass over the items for all four BPM buckets (they used to be four full filters)
+  const bpmOptions = useMemo(() => {
+    const counts = bpmRanges.map(() => 0);
+    for (const t of items) {
+      if (t.bpm === null) continue;
+      for (let i = 0; i < bpmRanges.length; i++) if (t.bpm >= bpmRanges[i].min && t.bpm <= bpmRanges[i].max) counts[i]++;
+    }
+    return bpmRanges.map((r, i) => ({ ...r, count: counts[i] }));
+  }, [items]);
   const keyOptions = useMemo(() => facet(items.map((t) => t.key).filter(Boolean)), [items]);
   const tagOptions = useMemo(() => facet(items.flatMap((t) => t.tags)), [items]);
   const filtering = bpm.length + keys.length + tags.length > 0 || type !== "all";
@@ -361,6 +415,49 @@ export function TrackBrowser({
   // drop selections that left the list (deleted, filtered out)
   const visibleIds = visible.map((t) => t.id);
   const selected = visibleIds.filter((id) => checked.has(id));
+
+  // Huge libraries (a linked folder with tens of thousands of files) can't render row for row: the list
+  // view switches to a window that only keeps the rows near the viewport in the DOM, with spacers above
+  // and below so the scrollbar still spans the whole list.
+  const virtual = view === "list" && visible.length > VIRTUAL_LIMIT;
+  const [range, setRange] = useState({ start: 0, end: 80 });
+  const listRef = useRef<HTMLUListElement>(null);
+  useEffect(() => setRange({ start: 0, end: 80 }), [listKey, virtual, compact]);
+  useEffect(() => {
+    if (!virtual) return;
+    const el = listRef.current;
+    if (!el) return;
+    // the element that actually scrolls this list (the app's <main>), or the window if it's the page
+    let scroller: Element | null = el.parentElement;
+    while (scroller && scroller !== document.body) {
+      const s = getComputedStyle(scroller);
+      if ((s.overflowY === "auto" || s.overflowY === "scroll") && scroller.scrollHeight > scroller.clientHeight) break;
+      scroller = scroller.parentElement;
+    }
+    const update = () => {
+      const rowH = compact ? rowHeights.compact : rowHeights.roomy;
+      const total = visible.length;
+      const top = el.getBoundingClientRect().top; // the ul keeps its full height via the spacers, so this is stable
+      const box = scroller ? scroller.getBoundingClientRect() : { top: 0, height: window.innerHeight };
+      const start = Math.max(0, Math.min(total, Math.floor((box.top - top) / rowH) - VIRTUAL_OVERSCAN));
+      const end = Math.min(total, start + Math.ceil(box.height / rowH) + VIRTUAL_OVERSCAN * 2);
+      setRange((r) => (r.start === start && r.end === end ? r : { start, end }));
+    };
+    update();
+    const target: Element | Window = scroller ?? window;
+    target.addEventListener("scroll", update, { passive: true });
+    target.addEventListener("resize", update);
+    return () => {
+      target.removeEventListener("scroll", update);
+      target.removeEventListener("resize", update);
+    };
+  }, [virtual, visible.length, compact]);
+
+  // the grid keeps its cards, but in batches: a 20,000-file library gets 240 at a time, "show more" for the rest
+  const [gridCap, setGridCap] = useState(GRID_STEP);
+  useEffect(() => setGridCap(GRID_STEP), [listKey, view]);
+  const gridItems = visible.length > gridCap ? visible.slice(0, gridCap) : visible;
+  const rowHeight = compact ? rowHeights.compact : rowHeights.roomy;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && setChecked(new Set());
     window.addEventListener("keydown", onKey);
@@ -374,10 +471,22 @@ export function TrackBrowser({
       else next.delete(id);
       return next;
     });
+  // the queue is the visible list around the clicked track, not the whole library: a folder with tens
+  // of thousands of files would make the player and the Now Playing panel carry all of them
+  const orderOf = useMemo(() => {
+    const m = new Map<string, number>();
+    visibleIds.forEach((id, i) => m.set(id, i));
+    return m;
+  }, [visibleIds]);
+  const queueFor = (t: Track) => {
+    const i = orderOf.get(t.id) ?? 0;
+    const start = Math.max(0, i - 25);
+    return visibleIds.slice(start, start + 500);
+  };
   const play = (t: Track) => {
     onSelect(t.id);
     if (currentId === t.id && isPlaying) player.pause();
-    else player.play(t.id, visibleIds);
+    else player.play(t.id, queueFor(t));
   };
   const dragIds = (id: string) => () => (checked.has(id) ? selected : [id]);
   const inTrash = items.some((t) => t.trashedAt);
@@ -562,13 +671,16 @@ export function TrackBrowser({
             {filtering ? <Chip onClick={clearFilters}>Clear filters</Chip> : !query.trim() && empty.action}
           </motion.div>
         ) : view === "list" ? (
-          <ul key={listKey} onMouseLeave={() => setHoverRow(null)} className="@container relative mt-1.5 divide-y divide-line">
-            <AnimatePresence initial={false} mode="popLayout">
-              {visible.map((t, i) => (
+          virtual ? (
+            // windowed: only the rows near the viewport are in the DOM, spacers keep the scrollbar true to the full list
+            <ul ref={listRef} key={listKey} onMouseLeave={() => setHoverRow(null)} className="@container relative mt-1.5 divide-y divide-line">
+              <li aria-hidden style={{ height: range.start * rowHeight }} />
+              {visible.slice(range.start, range.end).map((t, i) => (
                 <TrackRow
+                  plain
                   key={t.id}
                   track={t}
-                  index={i}
+                  index={range.start + i}
                   active={t.id === selectedId}
                   playing={t.id === currentId && isPlaying}
                   checked={checked.has(t.id)}
@@ -585,25 +697,59 @@ export function TrackBrowser({
                   onTag={(tag) => setTags((ts) => (ts.includes(tag) ? ts.filter((x) => x !== tag) : [...ts, tag]))}
                 />
               ))}
-            </AnimatePresence>
-          </ul>
+              <li aria-hidden style={{ height: Math.max(0, visible.length - range.end) * rowHeight }} />
+            </ul>
+          ) : (
+            <ul key={listKey} onMouseLeave={() => setHoverRow(null)} className="@container relative mt-1.5 divide-y divide-line">
+              <AnimatePresence initial={false} mode="popLayout">
+                {visible.map((t, i) => (
+                  <TrackRow
+                    key={t.id}
+                    track={t}
+                    index={i}
+                    active={t.id === selectedId}
+                    playing={t.id === currentId && isPlaying}
+                    checked={checked.has(t.id)}
+                    compact={compact}
+                    actions={actionsFor(t, { queue: visibleIds, playlistId })}
+                    dragIds={dragIds(t.id)}
+                    hovered={hoverRow === t.id}
+                    onHover={() => setHoverRow(t.id)}
+                    onSelect={() => onSelect(t.id)}
+                    onPlay={() => play(t)}
+                    onStar={() => actions.toggleStar(t.id)}
+                    onCheck={(on) => toggleChecked(t.id, on)}
+                    activeTags={tags}
+                    onTag={(tag) => setTags((ts) => (ts.includes(tag) ? ts.filter((x) => x !== tag) : [...ts, tag]))}
+                  />
+                ))}
+              </AnimatePresence>
+            </ul>
+          )
         ) : (
-          <ul key={listKey} className="mt-4 grid grid-cols-[repeat(auto-fill,minmax(9rem,1fr))] gap-x-4 gap-y-6">
-            <AnimatePresence initial={false} mode="popLayout">
-              {visible.map((t) => (
-                <TrackCard
-                  key={t.id}
-                  track={t}
-                  active={t.id === selectedId}
-                  playing={t.id === currentId && isPlaying}
-                  actions={actionsFor(t, { queue: visibleIds, playlistId })}
-                  dragIds={dragIds(t.id)}
-                  onSelect={() => onSelect(t.id)}
-                  onPlay={() => play(t)}
-                />
-              ))}
-            </AnimatePresence>
-          </ul>
+          <>
+            <ul key={listKey} className="mt-4 grid grid-cols-[repeat(auto-fill,minmax(9rem,1fr))] gap-x-4 gap-y-6">
+              <AnimatePresence initial={false} mode="popLayout">
+                {gridItems.map((t) => (
+                  <TrackCard
+                    key={t.id}
+                    track={t}
+                    active={t.id === selectedId}
+                    playing={t.id === currentId && isPlaying}
+                    actions={actionsFor(t, { queue: visibleIds, playlistId })}
+                    dragIds={dragIds(t.id)}
+                    onSelect={() => onSelect(t.id)}
+                    onPlay={() => play(t)}
+                  />
+                ))}
+              </AnimatePresence>
+            </ul>
+            {visible.length > gridCap && (
+              <div className="mt-6 flex justify-center">
+                <Button onClick={() => setGridCap((c) => c + GRID_STEP)}>{`Show ${Math.min(GRID_STEP, visible.length - gridCap)} more`}</Button>
+              </div>
+            )}
+          </>
         )}
       </section>
 

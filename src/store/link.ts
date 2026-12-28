@@ -11,7 +11,7 @@ export type ScanResult = { files: LinkedFile[]; skipped: number };
 // Hidden files and folders (".DS_Store", ".git"…) are left alone; archives are counted, not opened.
 export async function scanLinkedFolder(onFound?: (count: number) => void): Promise<ScanResult> {
   const root = linkedUsable();
-  if (!root) throw new Error("stash needs your OK to read the linked folder. Press Allow in Storage.");
+  if (!root) throw new Error("stash needs your OK to read the linked folder. Press Allow in Storage — it asks you to pick the folder again and only reads it.");
   const files: LinkedFile[] = [];
   let skipped = 0;
 

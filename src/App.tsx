@@ -20,7 +20,7 @@ import { TitleBar } from "./app/TitleBar";
 import { Onboarding } from "./app/Onboarding";
 import { useProfile } from "./store/profile";
 import { ACCEPT } from "./store/audio";
-import { allowFolder, useFolder } from "./store/folder";
+import { allowFolder, allowLinkedFolder, useFolder } from "./store/folder";
 import { TrackBrowser } from "./app/TrackBrowser";
 import { viewFor } from "./app/views";
 
@@ -42,11 +42,15 @@ function Shell() {
   const playingId = usePlayer((s) => s.id);
 
   // the player finds tracks through the latest state; a track starting becomes the selected one
-  const tracksRef = useRef(state.tracks);
-  tracksRef.current = state.tracks;
+  // a map, not .find: the queue can hold tens of thousands of ids and the player looks them up on every
+  // track change — 20,000 × 20,000 searches would freeze the page, the map is O(1)
+  const trackIndex = useRef(new Map<string, (typeof state.tracks)[number]>());
+  useEffect(() => {
+    trackIndex.current = new Map(state.tracks.map((t) => [t.id, t] as const));
+  }, [state.tracks]);
   useEffect(() => {
     player.bind(
-      (id) => tracksRef.current.find((t) => t.id === id),
+      (id) => trackIndex.current.get(id),
       (id) => {
         setSelectedId(id);
         actions.bump();
@@ -70,7 +74,7 @@ function Shell() {
     if (!needFolder && !needSource) return;
     toast("Allow stash to open your folder", {
       description: needFolder ? `Needed to play and save sounds in ${folder!.place}.` : `Needed to read and play sounds from ${source!.place}.`,
-      action: { label: "Allow", onClick: allowFolder },
+      action: { label: "Allow", onClick: needSource ? allowLinkedFolder : allowFolder },
       timeout: 0,
     });
   }, [folder, access, source, sourceAccess]);
