@@ -611,7 +611,7 @@ export function TrackBrowser({
               </motion.button>
             </li>
             <AnimatePresence>
-              {state.folders.filter((f) => !!f.pack === packsPage && !f.parentId).map((f, i) => (
+              {state.folders.filter((f) => (packsPage ? !!f.pack : !f.pack && !f.parentId)).map((f, i) => (
                 <FolderCard key={f.id} folder={f} count={folderCounts(f.id)} index={i} />
               ))}
             </AnimatePresence>

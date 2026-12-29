@@ -65,12 +65,13 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
     // Fits a folder scan into the library: new files become linked tracks, changed files are read again,
     // and linked tracks whose file is gone go to the Trash (their library entry only, never the file).
     // A file that is back on disk brings its track back from the Trash; tracks the user trashed stay there.
-    const applyLinkedScan = (files: LinkedFile[]) => {
+    const applyLinkedScan = (files: LinkedFile[], incremental = false) => {
       const before = new Map<string, Track>();
       for (const t of get().tracks) if (t.linked) before.set(t.linked.path, t);
       const onDisk = new Set(files.map((f) => f.path));
       const profile = getProfile();
       let stats = { added: 0, changed: 0, missing: 0 };
+      let committedFolders: Folder[] = [];
       update((cur) => {
         const folders = [...cur.folders];
         // each top-level folder in the linked folder becomes a collection ("Drums", "Loops"…)
@@ -151,26 +152,29 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
           if (Object.keys(patch).length) patches.set(old.id, patch);
         }
         let missing = 0;
-        for (const t of cur.tracks) {
-          if (!t.linked || onDisk.has(t.linked.path)) continue;
-          const patch: Partial<Track> = {};
-          if (!t.trashedAt) {
-            patch.trashedAt = Date.now();
-            missing++;
+        if (!incremental) {
+          for (const t of cur.tracks) {
+            if (!t.linked || onDisk.has(t.linked.path)) continue;
+            const patch: Partial<Track> = {};
+            if (!t.trashedAt) {
+              patch.trashedAt = Date.now();
+              missing++;
+            }
+            if (!t.linked.missing) patch.linked = { ...t.linked, missing: true };
+            if (Object.keys(patch).length) patches.set(t.id, { ...patches.get(t.id), ...patch });
           }
-          if (!t.linked.missing) patch.linked = { ...t.linked, missing: true };
-          if (Object.keys(patch).length) patches.set(t.id, { ...patches.get(t.id), ...patch });
         }
         stats = { added: added.length, changed, missing };
+        committedFolders = folders;
         return {
           ...cur,
           folders,
           tracks: [...added, ...cur.tracks.map((t) => (patches.has(t.id) ? { ...t, ...patches.get(t.id) } : t))],
         };
       });
-      // Detect .nfo pack metadata after folders are committed to state (avoids race conditions)
+      // Detect .nfo pack metadata using the folders we just computed (not stale get().folders)
       const root = linkedUsable();
-      if (root) {
+      if (root && committedFolders.length) {
         const parseNfoFile = (content: string) => {
           const lines = content.split(/\r?\n/);
           const metadata: { [key: string]: string } = {};
@@ -208,8 +212,8 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
           }
           return null;
         };
+        const snapshotFolders = committedFolders.filter((f) => f.linked && !f.pack);
         (async () => {
-          const snapshotFolders = get().folders.filter((f) => f.linked && !f.pack);
           const packUpdates = new Map<string, { kind: string }>();
           for (const f of snapshotFolders) {
             try {
@@ -638,7 +642,7 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
           const { files, skipped } = await scanLinkedFolder((_n) => {
           }, batchSize);
           const newOrModified = files.filter(f => f.modified > lastScan);
-          const stats = applyLinkedScan(newOrModified);
+          const stats = applyLinkedScan(newOrModified, true);
           const progressId = progress;
           if (progressId) setTimeout(() => progressToast.close(progressId), 400);
           update((s) => ({ ...s, lastScanTimestamp: Date.now() }));
