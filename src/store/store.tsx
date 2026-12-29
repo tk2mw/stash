@@ -102,7 +102,7 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
           }
         };
         
-        const readFolderNfoFile = async (dir: FileSystemDirectoryHandle): Promise<{ kind?: string; genre?: string; bpm?: number }> => {
+        const readFolderNfoFile = async (dir: FileSystemDirectoryHandle): Promise<{ kind?: string; genre?: string; bpm?: number } | null> => {
           try {
             for await (const entry of dir.values()) {
               if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.nfo')) {
@@ -126,7 +126,7 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
           } catch (e) {
             console.error(`Error reading folder contents for .nfo file detection:`, e);
           }
-          return {};
+          return null;
         };
         
         const folderFor = (path: string): string | null => {
@@ -185,10 +185,61 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
                 })();
               }
             }
+            const root = linkedUsable();
+            // nfo metadata for the parent top-level folder (fire-and-forget)
+            if (!f.pack && root) {
+              const folderRef: Folder = f;
+              (async () => {
+                for await (const entry of root.values()) {
+                  if (entry.kind === 'directory' && entry.name === top) {
+                    const dir = entry as FileSystemDirectoryHandle;
+                    const nfoData = await readFolderNfoFile(dir);
+                    if (nfoData) {
+                      update((s) => ({ ...s, folders: s.folders.map((x) => x.id === folderRef.id ? { ...x, pack: { kind: nfoData.kind || folderRef.name } } : x) }));
+                    }
+                    break;
+                  }
+                }
+              })();
+            }
             let sf = f.subfolders?.find((x) => x.name === sub);
             if (!sf) {
               sf = { id: uid(), name: sub, createdAt: Date.now(), linked: top, parentId: f.id };
               (f.subfolders = f.subfolders ?? []).push(sf);
+              // nfo metadata for the new subfolder (fire-and-forget)
+              if (root) {
+                const parentRef: Folder = f;
+                const subRef: Folder = sf;
+                (async () => {
+                  for await (const entry of root.values()) {
+                    if (entry.kind === 'directory' && entry.name === top) {
+                      const dir = entry as FileSystemDirectoryHandle;
+                      try {
+                        const subDir = await dir.getDirectoryHandle(sub);
+                        const nfoData = await readFolderNfoFile(subDir);
+                        if (nfoData) {
+                          update((s) => ({
+                            ...s,
+                            folders: s.folders.map((x) =>
+                              x.id === parentRef.id
+                                ? {
+                                    ...x,
+                                    subfolders: (x.subfolders ?? []).map((subItem) =>
+                                      subItem.id === subRef.id
+                                        ? { ...subItem, pack: { kind: nfoData.kind || subRef.name } }
+                                        : subItem
+                                    ),
+                                  }
+                                : x
+                            ),
+                          }));
+                        }
+                      } catch { /* subfolder may not exist yet on disk */ }
+                      break;
+                    }
+                  }
+                })();
+              }
             }
             return sf.id;
           }
