@@ -75,174 +75,31 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
         const folders = [...cur.folders];
         // each top-level folder in the linked folder becomes a collection ("Drums", "Loops"…)
         // subfolders under it are nested collections using parentId (e.g. "Drums/808s")
-        // folders with .nfo files get auto-detected pack metadata
-        const parseNfoFile = async (content: string) => {
-          try {
-            const lines = content.split(/\r?\n/);
-            const metadata: { [key: string]: string } = {};
-            
-            for (const line of lines) {
-              const trimmed = line.trim();
-              if (!trimmed || trimmed.startsWith('//')) continue;
-              
-              const colonIndex = trimmed.indexOf(':');
-              if (colonIndex > 0) {
-                const key = trimmed.substring(0, colonIndex).toLowerCase().trim();
-                const value = trimmed.substring(colonIndex + 1).trim();
-                if (key && value) {
-                  metadata[key] = value;
-                }
-              }
-            }
-            
-            return metadata;
-          } catch (e) {
-            console.error('Error parsing .nfo file:', e);
-            return null;
-          }
-        };
-        
-        const readFolderNfoFile = async (dir: FileSystemDirectoryHandle): Promise<{ kind?: string; genre?: string; bpm?: number } | null> => {
-          try {
-            for await (const entry of dir.values()) {
-              if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.nfo')) {
-                try {
-                  const file = await entry.getFile();
-                  const content = await file.text();
-                  const metadata = await parseNfoFile(content);
-                  
-                  if (metadata) {
-                    return {
-                      kind: metadata.kind || metadata.genre || undefined,
-                      genre: metadata.genre || undefined,
-                      bpm: metadata.bpm ? parseFloat(metadata.bpm) : undefined,
-                    };
-                  }
-                } catch (e) {
-                  console.error(`Error reading .nfo file in folder ${dir.name}:`, e);
-                }
-              }
-            }
-          } catch (e) {
-            console.error(`Error reading folder contents for .nfo file detection:`, e);
-          }
-          return null;
-        };
+        // folders with .nfo files get auto-detected pack metadata after the scan commits
         
         const folderFor = (path: string): string | null => {
           const slash = path.indexOf("/");
           if (slash < 0) return null;
           const top = path.slice(0, slash);
-          // check if there's a second level (e.g. "FL Drums/808s/Kick.wav")
           const secondSlash = path.indexOf("/", slash + 1);
+          // top-level folder ("FL Drums")
+          let f = folders.find((x) => x.linked === top && !x.parentId);
+          if (!f) {
+            f = { id: uid(), name: top, createdAt: Date.now(), linked: top };
+            folders.push(f);
+          }
           if (secondSlash < 0) {
             // single level: "FL Drums/Kick.wav" → collection "FL Drums"
-            let f = folders.find((x) => x.linked === top);
-            if (!f) {
-              // ensure a folder exists before doing async nfo read
-              f = { id: uid(), name: top, createdAt: Date.now(), linked: top };
-              folders.push(f);
-              // Check for .nfo file to get pack metadata (fire-and-forget)
-              const root = linkedUsable();
-              if (root) {
-                const folderRef: Folder = f;
-                (async () => {
-                  for await (const entry of root.values()) {
-                    if (entry.kind === 'directory' && entry.name === top) {
-                      const dir = entry as FileSystemDirectoryHandle;
-                      const nfoData = await readFolderNfoFile(dir);
-                      if (nfoData) {
-                        update((s) => ({ ...s, folders: s.folders.map((x) => x.id === folderRef.id ? { ...folderRef, pack: { kind: nfoData.kind || folderRef.name } } : x) }));
-                      }
-                    }
-                  }
-                })();
-              }
-            }
             return f.id;
-          } else {
-            // nested: "FL Drums/808s/Kick.wav" → collection "FL Drums" with sub "808s"
-            const sub = path.slice(slash + 1, secondSlash);
-            let f = folders.find((x) => x.linked === top && !x.parentId);
-            if (!f) {
-              // ensure a folder exists before doing async nfo read
-              f = { id: uid(), name: top, createdAt: Date.now(), linked: top };
-              folders.push(f);
-              // Check for .nfo file to get pack metadata (fire-and-forget)
-              const root = linkedUsable();
-              if (root) {
-                const folderRef: Folder = f;
-                (async () => {
-                  for await (const entry of root.values()) {
-                    if (entry.kind === 'directory' && entry.name === top) {
-                      const dir = entry as FileSystemDirectoryHandle;
-                      const nfoData = await readFolderNfoFile(dir);
-                      if (nfoData) {
-                        update((s) => ({ ...s, folders: s.folders.map((x) => x.id === folderRef.id ? { ...folderRef, pack: { kind: nfoData.kind || folderRef.name } } : x) }));
-                      }
-                    }
-                  }
-                })();
-              }
-            }
-            const root = linkedUsable();
-            // nfo metadata for the parent top-level folder (fire-and-forget)
-            if (!f.pack && root) {
-              const folderRef: Folder = f;
-              (async () => {
-                for await (const entry of root.values()) {
-                  if (entry.kind === 'directory' && entry.name === top) {
-                    const dir = entry as FileSystemDirectoryHandle;
-                    const nfoData = await readFolderNfoFile(dir);
-                    if (nfoData) {
-                      update((s) => ({ ...s, folders: s.folders.map((x) => x.id === folderRef.id ? { ...x, pack: { kind: nfoData.kind || folderRef.name } } : x) }));
-                    }
-                    break;
-                  }
-                }
-              })();
-            }
-            let sf = f.subfolders?.find((x) => x.name === sub);
-            if (!sf) {
-              sf = { id: uid(), name: sub, createdAt: Date.now(), linked: top, parentId: f.id };
-              (f.subfolders = f.subfolders ?? []).push(sf);
-              // nfo metadata for the new subfolder (fire-and-forget)
-              if (root) {
-                const parentRef: Folder = f;
-                const subRef: Folder = sf;
-                (async () => {
-                  for await (const entry of root.values()) {
-                    if (entry.kind === 'directory' && entry.name === top) {
-                      const dir = entry as FileSystemDirectoryHandle;
-                      try {
-                        const subDir = await dir.getDirectoryHandle(sub);
-                        const nfoData = await readFolderNfoFile(subDir);
-                        if (nfoData) {
-                          update((s) => ({
-                            ...s,
-                            folders: s.folders.map((x) =>
-                              x.id === parentRef.id
-                                ? {
-                                    ...x,
-                                    subfolders: (x.subfolders ?? []).map((subItem) =>
-                                      subItem.id === subRef.id
-                                        ? { ...subItem, pack: { kind: nfoData.kind || subRef.name } }
-                                        : subItem
-                                    ),
-                                  }
-                                : x
-                            ),
-                          }));
-                        }
-                      } catch { /* subfolder may not exist yet on disk */ }
-                      break;
-                    }
-                  }
-                })();
-              }
-            }
-            return sf.id;
           }
+          // nested: "FL Drums/808s/Kick.wav" → subfolder "808s" in flat folders list with parentId
+          const sub = path.slice(slash + 1, secondSlash);
+          let sf = folders.find((x) => x.parentId === f.id && x.name === sub);
+          if (!sf) {
+            sf = { id: uid(), name: sub, createdAt: Date.now(), linked: top, parentId: f.id };
+            folders.push(sf);
+          }
+          return sf.id;
         };
         const added: Track[] = [];
         const patches = new Map<string, Partial<Track>>();
@@ -275,6 +132,10 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
           }
           const link = old.linked!;
           const patch: Partial<Track> = {};
+          const targetFolderId = folderFor(f.path);
+          if (old.folderId !== targetFolderId) {
+            patch.folderId = targetFolderId;
+          }
           if (old.size !== f.size || link.modified !== f.modified) {
             // the file changed on disk: read its length, BPM and key again
             patch.size = f.size;
@@ -307,6 +168,71 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
           tracks: [...added, ...cur.tracks.map((t) => (patches.has(t.id) ? { ...t, ...patches.get(t.id) } : t))],
         };
       });
+      // Detect .nfo pack metadata after folders are committed to state (avoids race conditions)
+      const root = linkedUsable();
+      if (root) {
+        const parseNfoFile = (content: string) => {
+          const lines = content.split(/\r?\n/);
+          const metadata: { [key: string]: string } = {};
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith('//')) continue;
+            const colonIndex = trimmed.indexOf(':');
+            if (colonIndex > 0) {
+              const key = trimmed.substring(0, colonIndex).toLowerCase().trim();
+              const value = trimmed.substring(colonIndex + 1).trim();
+              if (key && value) metadata[key] = value;
+            }
+          }
+          return metadata;
+        };
+        const readFolderNfoFile = async (dir: FileSystemDirectoryHandle): Promise<{ kind?: string; genre?: string; bpm?: number } | null> => {
+          try {
+            for await (const entry of dir.values()) {
+              if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.nfo')) {
+                try {
+                  const file = await entry.getFile();
+                  const metadata = parseNfoFile(await file.text());
+                  return {
+                    kind: metadata.kind || metadata.genre || undefined,
+                    genre: metadata.genre || undefined,
+                    bpm: metadata.bpm ? parseFloat(metadata.bpm) : undefined,
+                  };
+                } catch (e) {
+                  console.error(`Error reading .nfo file in folder ${dir.name}:`, e);
+                }
+              }
+            }
+          } catch (e) {
+            console.error(`Error reading folder contents for .nfo file detection:`, e);
+          }
+          return null;
+        };
+        (async () => {
+          const snapshotFolders = get().folders.filter((f) => f.linked && !f.pack);
+          const packUpdates = new Map<string, { kind: string }>();
+          for (const f of snapshotFolders) {
+            try {
+              if (!f.parentId) {
+                const dir = await root.getDirectoryHandle(f.linked!);
+                const nfoData = await readFolderNfoFile(dir);
+                if (nfoData) packUpdates.set(f.id, { kind: nfoData.kind || f.name });
+              } else {
+                const parentDir = await root.getDirectoryHandle(f.linked!);
+                const subDir = await parentDir.getDirectoryHandle(f.name);
+                const nfoData = await readFolderNfoFile(subDir);
+                if (nfoData) packUpdates.set(f.id, { kind: nfoData.kind || f.name });
+              }
+            } catch { /* folder may not exist on disk */ }
+          }
+          if (packUpdates.size) {
+            update((s) => ({
+              ...s,
+              folders: s.folders.map((f) => (packUpdates.has(f.id) ? { ...f, pack: packUpdates.get(f.id) } : f)),
+            }));
+          }
+        })();
+      }
       return stats;
     };
 

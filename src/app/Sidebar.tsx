@@ -92,7 +92,6 @@ export function Sidebar({ route, className, onNavigate }: { route: Route; classN
   const { state, actions } = useStore();
   const dialog = useDialog();
   const [quota, setQuota] = useState<number | null>(null);
-  const [expandedFolders, _setExpandedFolders] = useState<Set<string>>(new Set());
   useEffect(() => {
     navigator.storage?.estimate().then((e) => setQuota(e.quota ?? null)).catch(() => setQuota(null));
   }, []);
@@ -117,10 +116,11 @@ export function Sidebar({ route, className, onNavigate }: { route: Route; classN
     ...state.folders
       .filter((f) => !f.pack && !f.parentId)
       .map((f) => {
-        const isExpanded = expandedFolders.has(f.id);
+        const childIds = new Set(state.folders.filter((c) => c.parentId === f.id).map((c) => c.id));
+        const count = live.filter((t) => t.folderId === f.id || (t.folderId && childIds.has(t.folderId))).length;
         return {
         label: f.name,
-        count: live.filter((t) => t.folderId === f.id).length + (isExpanded ? live.filter((t) => t.folderId && t.folderId.startsWith(f.id + "/")).length : 0),
+        count,
         icon: <FolderIcon />,
         to: { name: "folder", id: f.id } as Route,
         onDrop: (ids: string[]) => actions.move(ids, f.id),
