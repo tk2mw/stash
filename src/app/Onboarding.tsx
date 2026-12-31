@@ -183,7 +183,7 @@ function Setup() {
       <CardTop />
       <div className="my-auto py-10">
         <Title>{"Saved on\nthis computer."}</Title>
-        <p className="mt-6 max-w-[30rem] text-md text-fg-muted">Write how you sign your beats, then pick a folder for your sounds and how much space stash may use.</p>
+        <p className="mt-6 max-w-[30rem] text-md text-fg-muted">Write how you sign your beats, then pick a folder for your sounds or link one you already have, and how much space stash may use.</p>
         <div className="mt-8 flex max-w-[34rem] flex-col gap-6">
           <LineField label="Artist name" name="name" autoComplete="nickname" required maxLength={60} placeholder="How you sign your beats" />
           <StorageSettings />

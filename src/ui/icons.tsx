@@ -15,6 +15,8 @@ import { CloseIcon as Close } from "@solar-icons/react/linear/close";
 import { CloudStorageIcon } from "@solar-icons/react/linear/cloud-storage";
 import { CompassIcon as Compass } from "@solar-icons/react/linear/compass";
 import { CupHotIcon } from "@solar-icons/react/linear/cup-hot";
+import { RefreshIcon as Refresh } from "@solar-icons/react/linear/refresh";
+export const RefreshIcon = icon(Refresh);
 import { DownloadMinimalisticIcon } from "@solar-icons/react/linear/download-minimalistic";
 import { FileIcon as File } from "@solar-icons/react/linear/file";
 import { MusicNoteIcon } from "@solar-icons/react/linear/music-note";

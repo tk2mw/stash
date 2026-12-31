@@ -3,9 +3,21 @@ import { player } from "../player/player";
 import { playSound } from "../ui/sound";
 import { progressToast, toast } from "../ui/Toast";
 import { getProfile } from "./profile";
-import { analyzeFile, audioBlob, downloadTrack, fileName, isKitFile, isSupported, parseName, saveBlob } from "./audio";
+import { analyzeFile, audioBlob, downloadTrack, extOf, fileName, isKitFile, isSupported, parseName, saveBlob } from "./audio";
 import { clearFiles, deleteFile, loadState, putFile, saveState } from "./db";
-import { chooseFolder as pickFolder, exportToFolder, folderLimit, removeAllFiles, removeFile, saveFile } from "./folder";
+import {
+  chooseFolder as pickFolder,
+  chooseLinkedFolder,
+  clearLinkedFolder,
+  exportToFolder,
+  folderLimit,
+  linkedUsable,
+  readLinkedFile,
+  removeAllFiles,
+  removeFile,
+  saveFile,
+} from "./folder";
+import { scanLinkedFolder, type LinkedFile } from "./link";
 import { dayKey, emptyState, migrate } from "./seed";
 import { playable, type Folder, type LibraryState, type Playlist, type Track } from "./types";
 import { uniqueNames, zip } from "./zip";
@@ -37,19 +49,297 @@ export async function shrinkImage(file: Blob, max = 1024): Promise<Blob> {
   }
 }
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
-export const ARTIST = "talk2me";
+export const ARTIST = "Unknown";
 
 function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => void, get: () => LibraryState) {
+  // one background pass over the linked folder at a time (reading BPM, key and waveform from the originals)
+  const analyzing = useRef(false);
   return useMemo(() => {
-    const patchTracks = (ids: string[], patch: (t: Track) => Partial<Track>) =>
-      update((s) => ({ ...s, tracks: s.tracks.map((t) => (ids.includes(t.id) ? { ...t, ...patch(t) } : t)) }));
+    const patchTracks = (ids: string[], patch: (t: Track) => Partial<Track>) => {
+      const set = new Set(ids); // a selection can be thousands of tracks; a set keeps the pass linear
+      return update((s) => ({ ...s, tracks: s.tracks.map((t) => (set.has(t.id) ? { ...t, ...patch(t) } : t)) }));
+    };
     const bump = (n = 1) => update((s) => ({ ...s, activity: { ...s.activity, [dayKey(Date.now())]: (s.activity[dayKey(Date.now())] ?? 0) + n } }));
     const title = (id: string) => get().tracks.find((t) => t.id === id)?.title ?? "Item";
+
+    // Fits a folder scan into the library: new files become linked tracks, changed files are read again,
+    // and linked tracks whose file is gone go to the Trash (their library entry only, never the file).
+    // A file that is back on disk brings its track back from the Trash; tracks the user trashed stay there.
+    const applyLinkedScan = (files: LinkedFile[], incremental = false) => {
+      const before = new Map<string, Track>();
+      for (const t of get().tracks) if (t.linked) before.set(t.linked.path, t);
+      const onDisk = new Set(files.map((f) => f.path));
+      const profile = getProfile();
+      let stats = { added: 0, changed: 0, missing: 0 };
+      let committedFolders: Folder[] = [];
+      update((cur) => {
+        const folders = [...cur.folders];
+        // each top-level folder in the linked folder becomes a collection ("Drums", "Loops"…)
+        // subfolders under it are nested collections using parentId (e.g. "Drums/808s")
+        // folders with .nfo files get auto-detected pack metadata after the scan commits
+        
+        const folderFor = (path: string): string | null => {
+          const slash = path.indexOf("/");
+          if (slash < 0) return null;
+          const top = path.slice(0, slash);
+          const secondSlash = path.indexOf("/", slash + 1);
+          // top-level folder ("FL Drums")
+          let f = folders.find((x) => x.linked === top && !x.parentId);
+          if (!f) {
+            f = { id: uid(), name: top, createdAt: Date.now(), linked: top };
+            folders.push(f);
+          }
+          if (secondSlash < 0) {
+            // single level: "FL Drums/Kick.wav" → collection "FL Drums"
+            return f.id;
+          }
+          // nested: "FL Drums/808s/Kick.wav" → subfolder "808s" in flat folders list with parentId
+          const sub = path.slice(slash + 1, secondSlash);
+          let sf = folders.find((x) => x.parentId === f.id && x.name === sub);
+          if (!sf) {
+            sf = { id: uid(), name: sub, createdAt: Date.now(), linked: top, parentId: f.id };
+            folders.push(sf);
+          }
+          return sf.id;
+        };
+        const added: Track[] = [];
+        const patches = new Map<string, Partial<Track>>();
+        let changed = 0;
+        for (const f of files) {
+          const old = before.get(f.path);
+          if (!old) {
+            const meta = parseName(f.name);
+            const ext = extOf(f.name);
+              added.push({
+                id: uid(),
+                title: meta.title,
+                artist: profile?.name || ARTIST,
+                type: "sample",
+                tags: [],
+                key: meta.key,
+                bpm: meta.bpm,
+                duration: 0,
+                format: ext === "aif" ? "AIFF" : ext.toUpperCase(),
+                size: f.size,
+                addedAt: Date.now(),
+                peaks: [],
+                folderId: folderFor(f.path),
+                starred: false,
+                trashedAt: null,
+                fileId: null,
+                linked: { path: f.path, modified: f.modified, analyzed: false },
+              });
+            continue;
+          }
+          const link = old.linked!;
+          const patch: Partial<Track> = {};
+          const targetFolderId = folderFor(f.path);
+          if (old.folderId !== targetFolderId) {
+            patch.folderId = targetFolderId;
+          }
+          if (old.size !== f.size || link.modified !== f.modified) {
+            // the file changed on disk: read its length, BPM and key again
+            patch.size = f.size;
+            patch.peaks = [];
+            patch.linked = { ...link, modified: f.modified, analyzed: false, missing: false };
+            // a file that was gone and is back (perhaps edited while away) leaves the Trash again
+            if (link.missing) patch.trashedAt = null;
+            changed++;
+          } else if (link.missing) {
+            patch.trashedAt = null;
+            patch.linked = { ...link, missing: false };
+          }
+          if (Object.keys(patch).length) patches.set(old.id, patch);
+        }
+        let missing = 0;
+        if (!incremental) {
+          for (const t of cur.tracks) {
+            if (!t.linked || onDisk.has(t.linked.path)) continue;
+            const patch: Partial<Track> = {};
+            if (!t.trashedAt) {
+              patch.trashedAt = Date.now();
+              missing++;
+            }
+            if (!t.linked.missing) patch.linked = { ...t.linked, missing: true };
+            if (Object.keys(patch).length) patches.set(t.id, { ...patches.get(t.id), ...patch });
+          }
+        }
+        stats = { added: added.length, changed, missing };
+        committedFolders = folders;
+        return {
+          ...cur,
+          folders,
+          tracks: [...added, ...cur.tracks.map((t) => (patches.has(t.id) ? { ...t, ...patches.get(t.id) } : t))],
+        };
+      });
+      // Detect .nfo pack metadata using the folders we just computed (not stale get().folders)
+      const root = linkedUsable();
+      if (root && committedFolders.length) {
+        const parseNfoFile = (content: string) => {
+          const lines = content.split(/\r?\n/);
+          const metadata: { [key: string]: string } = {};
+          for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed || trimmed.startsWith('//')) continue;
+            const colonIndex = trimmed.indexOf(':');
+            if (colonIndex > 0) {
+              const key = trimmed.substring(0, colonIndex).toLowerCase().trim();
+              const value = trimmed.substring(colonIndex + 1).trim();
+              if (key && value) metadata[key] = value;
+            }
+          }
+          return metadata;
+        };
+        const readFolderNfoFile = async (dir: FileSystemDirectoryHandle): Promise<{ kind?: string; genre?: string; bpm?: number } | null> => {
+          try {
+            for await (const entry of dir.values()) {
+              if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.nfo')) {
+                try {
+                  const file = await entry.getFile();
+                  const metadata = parseNfoFile(await file.text());
+                  return {
+                    kind: metadata.kind || metadata.genre || undefined,
+                    genre: metadata.genre || undefined,
+                    bpm: metadata.bpm ? parseFloat(metadata.bpm) : undefined,
+                  };
+                } catch (e) {
+                  console.error(`Error reading .nfo file in folder ${dir.name}:`, e);
+                }
+              }
+            }
+          } catch (e) {
+            console.error(`Error reading folder contents for .nfo file detection:`, e);
+          }
+          return null;
+        };
+        const snapshotFolders = committedFolders.filter((f) => f.linked && !f.pack);
+        (async () => {
+          const packUpdates = new Map<string, { kind: string }>();
+          for (const f of snapshotFolders) {
+            try {
+              if (!f.parentId) {
+                const dir = await root.getDirectoryHandle(f.linked!);
+                const nfoData = await readFolderNfoFile(dir);
+                if (nfoData) packUpdates.set(f.id, { kind: nfoData.kind || f.name });
+              } else {
+                const parentDir = await root.getDirectoryHandle(f.linked!);
+                const subDir = await parentDir.getDirectoryHandle(f.name);
+                const nfoData = await readFolderNfoFile(subDir);
+                if (nfoData) packUpdates.set(f.id, { kind: nfoData.kind || f.name });
+              }
+            } catch { /* folder may not exist on disk */ }
+          }
+          if (packUpdates.size) {
+            update((s) => ({
+              ...s,
+              folders: s.folders.map((f) => (packUpdates.has(f.id) ? { ...f, pack: packUpdates.get(f.id) } : f)),
+            }));
+          }
+        })();
+      }
+      return stats;
+    };
+
+    // Reads length, BPM, key and waveform for linked tracks that haven't been read yet (or changed on disk).
+    // The originals are only read; nothing is written to the linked folder. One file at a time, the page gets
+    // the CPU back between files, and results are written to the library in batches, so a folder with tens of
+    // thousands of files stays readable while the pass runs. Stops when access is missing, resumes on the
+    // next call (after Allow, or on the next launch).
+    const analyzeLinked = async () => {
+      if (analyzing.current) return;
+      if (!linkedUsable()) return;
+      // snapshot of the work; a rescan can add or change entries while this pass runs
+      const queue = get().tracks.filter((t) => t.linked && !t.linked.analyzed && !t.linked.missing);
+      if (!queue.length) return;
+      analyzing.current = true;
+      const patches = new Map<string, { path: string; modified: number; patch: Partial<Track> }>();
+      const flush = () => {
+        if (!patches.size) return;
+        // snapshot the batch before clearing: the updater below runs later, when React commits,
+        // and must read the data it was handed, not a live map that keeps changing underneath it
+        const byId = new Map(patches);
+        patches.clear();
+        update((s) => ({
+          ...s,
+          tracks: s.tracks.map((t) => {
+            const rec = byId.get(t.id);
+            if (!rec) return t;
+            // only touch the track if it is still there, still linked to the same version of the file
+            const cur = t.linked;
+            if (cur && (cur.path !== rec.path || cur.modified !== rec.modified)) return t;
+            return { ...t, ...rec.patch };
+          }),
+        }));
+      };
+      let progress = progressToast.open("Reading BPM, key and waveform");
+      let done = 0;
+      const total = queue.length;
+      try {
+        for (const t of queue) {
+          if (!linkedUsable()) break; // access lost: the pass picks up again after Allow
+          const link = t.linked!;
+          let patch: Partial<Track>;
+          try {
+            const file = await readLinkedFile(link.path);
+            if (!file) {
+              patch = { trashedAt: Date.now(), linked: { ...link, missing: true } };
+            } else {
+              const analysis = await analyzeFile(file);
+              const meta = parseName(file.name);
+              const audio = playable(analysis);
+              patch = {
+                ...analysis,
+                // as with an upload: a BPM or key written in the file name wins over what the audio suggests
+                key: audio ? meta.key || analysis.key : "",
+                bpm: audio ? (meta.bpm ?? analysis.bpm) : null,
+                // keep the scanned date, so the next scan doesn't treat the file as changed
+                linked: { ...link, analyzed: true },
+              };
+            }
+          } catch {
+            // unreadable file or a codec this browser can't decode: keep the entry, don't retry it every launch
+            patch = { linked: { ...link, analyzed: true } };
+          }
+          done++;
+          patches.set(t.id, { path: link.path, modified: link.modified, patch });
+          if (done % 25 === 0 || done === total) {
+            flush();
+            progressToast.set(progress, done / total, `${done} of ${total} · ${t.title}`);
+            // don't rely on the debounced library save mid-pass: checkpoint progress every 500 files
+            // (the state being saved is at most one batch old; the finally below saves the rest)
+            if (done % 500 === 0) void saveState(get()).catch(() => undefined);
+          }
+          // let the page breathe between files (scroll, typing, other tabs)
+          await new Promise((r) => setTimeout(r, 0));
+        }
+        flush();
+      } finally {
+        analyzing.current = false;
+        progressToast.set(progress, 1, "Done");
+        setTimeout(() => progressToast.close(progress), 800);
+        // keep what this pass read: the debounced save may still be waiting out its ten-second
+        // window, and the last flush is not in get() until React has committed — give it two ticks
+        await new Promise((r) => setTimeout(r, 0));
+        await new Promise((r) => setTimeout(r, 0));
+        void saveState(get()).catch(() => undefined);
+        // a rescan may have added work while this pass was running
+        if (linkedUsable() && get().tracks.some((t) => t.linked && !t.linked.analyzed && !t.linked.missing)) setTimeout(() => void analyzeLinked(), 100);
+      }
+    };
 
     const actions = {
       bump,
 
       updateTrack: (id: string, patch: Partial<Track>) => patchTracks([id], () => patch),
+      updateTracks: (ids: string[], patch: Partial<Track>) => {
+        return update((s) => ({
+          ...s,
+          tracks: s.tracks.map((t) => {
+            if (ids.includes(t.id)) return { ...t, ...patch };
+            return t;
+          })
+        }));
+      },
       setStarred: (ids: string[], starred: boolean) => {
         patchTracks(ids, () => ({ starred }));
         if (ids.length > 1) toast(starred ? `Starred ${plural(ids.length, "item")}` : `Unstarred ${plural(ids.length, "item")}`);
@@ -278,13 +568,104 @@ function useLibraryActions(update: (fn: (s: LibraryState) => LibraryState) => vo
           // closing the picker isn't an error
           if ((e as Error).name !== "AbortError") toast("Couldn't use that folder", { description: (e as Error).message, type: "error" });
         } finally {
-          if (progress) setTimeout(() => progressToast.close(progress!), 600);
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 600);
         }
       },
 
+      // Pick a folder the user already has and show its audio files in place: nothing is copied or renamed.
+      linkFolder: async () => {
+        let progress: string | null = null;
+        try {
+          // the picker must be the first await (browsers only open it straight from a click)
+          const source = await chooseLinkedFolder();
+          const { files, skipped } = await scanLinkedFolder((n) => {
+            progress ??= progressToast.open("Scanning your folder");
+            progressToast.set(progress, 0.95 * (1 - 1 / (1 + n / 1500)), `${n.toLocaleString()} audio files found…`);
+          });
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 400);
+          progress = null;
+          const stats = applyLinkedScan(files);
+          const bytes = files.reduce((n, f) => n + f.size, 0);
+          const size = bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(bytes / 1e6))} MB`;
+          toast(`Linked “${source.place}”`, {
+            description:
+              `${plural(files.length, "file")} (${size}) stay where they are, no copies made.` +
+              (skipped ? ` ${plural(skipped, "archive")} skipped.` : "") +
+              (stats.missing ? ` ${plural(stats.missing, "missing file")} moved to Trash.` : ""),
+          });
+        } catch (e) {
+          if ((e as Error).name !== "AbortError") toast("Couldn't link that folder", { description: (e as Error).message, type: "error" });
+        } finally {
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 400);
+        }
+      },
+
+      // Look through the linked folder again: new files join the library, changed ones are read again,
+      // and files that are gone leave the library (they go to the Trash; nothing on disk is touched).
+      rescanFolder: async () => {
+        let progress: string | null = null;
+        try {
+          if (!linkedUsable()) await chooseLinkedFolder();
+          const { files, skipped } = await scanLinkedFolder((n) => {
+            progress ??= progressToast.open("Scanning your folder");
+            progressToast.set(progress, 0.95 * (1 - 1 / (1 + n / 1500)), `${n.toLocaleString()} audio files found…`);
+          });
+          const stats = applyLinkedScan(files);
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 400);
+          update((s) => ({ ...s, lastScanTimestamp: Date.now() }));
+          const bits = [
+            `${plural(files.length, "file")} in the folder`,
+            stats.added ? `${stats.added} new` : "",
+            stats.changed ? `${stats.changed} changed` : "",
+            stats.missing ? `${stats.missing} gone (moved to Trash)` : "",
+            skipped ? `${skipped} archive${skipped === 1 ? "" : "s"} skipped` : "",
+          ].filter(Boolean);
+          toast("Linked folder rescanned", { description: bits.join(" · ") });
+        } catch (e) {
+          if ((e as Error).name !== "AbortError") toast("Couldn't rescan the folder", { description: (e as Error).message, type: "error" });
+        } finally {
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 400);
+        }
+      },
+
+      refreshFolder: async () => {
+        let progress: string | null = null;
+        try {
+          if (!linkedUsable()) await chooseLinkedFolder();
+          const batchSize = get().lowRamMode ? 200 : 500;
+          const lastScan = get().lastScanTimestamp ?? 0;
+          const { files, skipped } = await scanLinkedFolder((_n) => {
+          }, batchSize);
+          const newOrModified = files.filter(f => f.modified > lastScan);
+          const stats = applyLinkedScan(newOrModified, true);
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 400);
+          update((s) => ({ ...s, lastScanTimestamp: Date.now() }));
+          const bits = [
+            `${plural(newOrModified.length, "new or changed file")} found`,
+            stats.added ? `${stats.added} added` : "",
+            stats.changed ? `${stats.changed} updated` : "",
+            skipped ? `${skipped} archive${skipped === 1 ? "" : "s"} skipped` : "",
+          ].filter(Boolean);
+          toast("Linked folder refreshed", { description: bits.join(" · ") });
+        } catch (e) {
+          if ((e as Error).name !== "AbortError") toast("Couldn't refresh the folder", { description: (e as Error).message, type: "error" });
+        } finally {
+          const progressId = progress;
+          if (progressId) setTimeout(() => progressToast.close(progressId), 400);
+        }
+      },
+
+      analyzeLinked,
+
       reset: async () => {
         player.forget(get().tracks.map((t) => t.id));
-        await Promise.all([clearFiles(), removeAllFiles()]).catch(() => undefined);
+        await Promise.all([clearFiles(), removeAllFiles(), clearLinkedFolder()]).catch(() => undefined);
         update(() => emptyState());
         toast("Library cleared");
       },
@@ -329,19 +710,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       });
   }, []);
 
-  // save a moment after the last change
+  // save a moment after the last change; while changes keep coming in (a long background analysis of a
+  // linked folder), at most once every ten seconds — the whole library goes to disk, not every batch
+  const lastSave = useRef(0);
   useEffect(() => {
     if (!state) return;
     if (fromOtherTab.current) {
       fromOtherTab.current = false; // that tab already saved and sent it
       return;
     }
+    const wait = Math.max(250, 10_000 - (Date.now() - lastSave.current));
     const t = setTimeout(() => {
-      if (persist.current)
+      if (persist.current) {
+        lastSave.current = Date.now();
         saveState(state)
           .then(() => channel.current?.postMessage(state))
           .catch(() => toast("Couldn't save your last changes", { description: "Storage may be full.", type: "error" }));
-    }, 250);
+      }
+    }, wait);
     return () => clearTimeout(t);
   }, [state]);
 

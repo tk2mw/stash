@@ -1,7 +1,9 @@
 import { useRef, type ReactNode, type Ref } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { UndoIcon, CalendarIcon, CloudIcon, CompassIcon, KeyboardIcon, MenuIcon, PlusIcon, UserIcon, VolumeIcon } from "../ui/icons";
+import { UndoIcon, CalendarIcon, CloudIcon, CompassIcon, KeyboardIcon, MenuIcon, PlusIcon, UserIcon, VolumeIcon, RefreshIcon } from "../ui/icons";
+import { Button } from "../ui/Button";
 import { sounds, useSoundsEnabled } from "../ui/sound";
+import { useFolder } from "../store/folder";
 import { useStore } from "../store/store";
 import { ACCEPT } from "../store/audio";
 import { BeamSearch } from "../ui/BeamSearch";
@@ -38,6 +40,7 @@ export function TopBar({
   className?: string;
 }) {
   const { actions } = useStore();
+  const { source } = useFolder();
   const dialog = useDialog();
   const upload = useUpload();
   const soundsOn = useSoundsEnabled();
@@ -58,6 +61,18 @@ export function TopBar({
         </AnimatePresence>
         {headerActions}
       </div>
+      {source && (
+        <div className="flex gap-2">
+          <Button onClick={() => actions.refreshFolder()} className="flex items-center gap-1">
+            <RefreshIcon size="1rem" weight="bold" />
+            <span>Refresh</span>
+          </Button>
+          <Button onClick={() => actions.rescanFolder()} className="flex items-center gap-1">
+            <RefreshIcon size="1rem" weight="bold" />
+            <span>Rescan</span>
+          </Button>
+        </div>
+      )}
       <BeamSearch ref={searchRef} value={query} onChange={onQuery} placeholder="Search tracks, packs, tags…" className="order-last w-full md:order-none md:w-[27.875rem] md:min-w-45 md:shrink" />
       {/* +15rem (the sidebar width) puts the search in the middle of the window, not of the header */}
       <div className="flex flex-1 items-center justify-end gap-3 md:basis-0 xl:basis-60">

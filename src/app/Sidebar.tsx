@@ -98,8 +98,10 @@ export function Sidebar({ route, className, onNavigate }: { route: Route; classN
 
   const hover = useState<string | null>(null);
   const live = state.tracks.filter((t) => !t.trashedAt);
-  const { folder } = useFolder();
-  const used = state.tracks.reduce((sum, t) => sum + t.size, 0);
+  const { folder, source } = useFolder();
+  // copies stash keeps count against its limit; linked files stay in the user's own folder
+  const used = state.tracks.reduce((sum, t) => sum + (t.fileId ? t.size : 0), 0);
+  const linkedSize = state.tracks.reduce((sum, t) => sum + (t.linked && !t.linked.missing ? t.size : 0), 0);
   // with a folder on the computer the user's own limit is the capacity; otherwise what the browser allows
   const capacity = folder?.limit ?? quota ?? 50e9;
 
@@ -113,17 +115,38 @@ export function Sidebar({ route, className, onNavigate }: { route: Route; classN
     { label: "All Tracks", count: live.filter((t) => t.type === "track").length, icon: <ListIcon />, to: { name: "library" }, noActive: true },
     ...state.folders
       .filter((f) => !f.pack && !f.parentId)
-      .map((f) => ({
-      label: f.name,
-      count: live.filter((t) => t.folderId === f.id).length,
-      icon: <FolderIcon />,
-      to: { name: "folder", id: f.id } as Route,
-      onDrop: (ids: string[]) => actions.move(ids, f.id),
-      menu: [
-        { label: "Rename…", icon: <PenIcon size="1rem" />, onSelect: () => dialog({ kind: "name", title: "Rename folder", label: "Name", initial: f.name, submit: "Save", onSubmit: (name) => actions.updateFolder(f.id, { name }) }) },
-        { label: "Delete folder…", icon: <TrashIcon size="1rem" />, danger: true, onSelect: () => dialog({ kind: "confirm", title: `Delete “${f.name}”?`, description: "The folder goes away; its items stay in your Library.", confirm: "Delete folder", danger: true, onConfirm: () => actions.deleteFolder(f.id) }) },
-      ] satisfies MenuEntry[],
-    })),
+      .map((f) => {
+        const childIds = new Set(state.folders.filter((c) => c.parentId === f.id).map((c) => c.id));
+        const count = live.filter((t) => t.folderId === f.id || (t.folderId && childIds.has(t.folderId))).length;
+        return {
+        label: f.name,
+        count,
+        icon: <FolderIcon />,
+        to: { name: "folder", id: f.id } as Route,
+        onDrop: (ids: string[]) => actions.move(ids, f.id),
+        menu: [
+          { label: "Rename…", icon: <PenIcon size="1rem" />, onSelect: () => dialog({ kind: "name", title: "Rename folder", label: "Name", initial: f.name, submit: "Save", onSubmit: (name) => actions.updateFolder(f.id, { name }) }) },
+          { label: "Delete folder…", icon: <TrashIcon size="1rem" />, danger: true, onSelect: () => dialog({ kind: "confirm", title: `Delete “${f.name}”?`, description: "The folder goes away; its items stay in your Library.", confirm: "Delete folder", danger: true, onConfirm: () => actions.deleteFolder(f.id) }) },
+        ] satisfies MenuEntry[],
+        };
+      }),
+    ...state.folders
+      .filter((f) => !f.pack && f.parentId)
+      .map((f) => {
+        const parent = state.folders.find((pf) => pf.id === f.parentId);
+        const label = parent ? `${parent.name}/${f.name}` : f.name;
+        return {
+        label,
+        count: live.filter((t) => t.folderId === f.id).length,
+        icon: <FolderIcon />,
+        to: { name: "folder", id: f.id } as Route,
+        onDrop: (ids: string[]) => actions.move(ids, f.id),
+        menu: [
+          { label: "Rename…", icon: <PenIcon size="1rem" />, onSelect: () => dialog({ kind: "name", title: "Rename folder", label: "Name", initial: f.name, submit: "Save", onSubmit: (name) => actions.updateFolder(f.id, { name }) }) },
+          { label: "Delete folder…", icon: <TrashIcon size="1rem" />, danger: true, onSelect: () => dialog({ kind: "confirm", title: `Delete “${f.name}”?`, description: "The folder goes away; its items stay in your Library.", confirm: "Delete folder", danger: true, onConfirm: () => actions.deleteFolder(f.id) }) },
+        ] satisfies MenuEntry[],
+        };
+      }),
   ];
   const playlists: Item[] = state.playlists.map((p) => ({
     label: p.name,
@@ -179,15 +202,15 @@ export function Sidebar({ route, className, onNavigate }: { route: Route; classN
         type="button"
         onClick={() => dialog({ kind: "storage" })}
         className="flex shrink-0 items-center gap-3.5 rounded-lg border border-line px-3.5 py-3 text-left transition-colors hover:bg-surface"
-        title={folder ? `Saved in ${folder.place}` : "Space stash may use inside this browser"}
+        title={folder ? `Saved in ${folder.place}` : source ? `Linked from ${source.place}` : "Space stash may use inside this browser"}
       >
         {folder ? <FolderIcon size="1.75rem" weight="light" className="shrink-0" /> : <CloudIcon size="1.75rem" weight="light" className="shrink-0" />}
         <span className="min-w-0 flex-1">
           <span className="block text-base">Storage</span>
           <span className="block truncate text-sm text-fg-muted">
-            {formatBytes(used)} of {formatBytes(capacity)}
+            {!folder && source ? `${formatBytes(linkedSize)} linked in place` : `${formatBytes(used)} of ${formatBytes(capacity)}`}
           </span>
-          <ProgressBar value={Math.max(Math.min(used / capacity, 1), 0.02)} max={1} label="Storage used" className="mt-1.5" />
+          {(!source || folder) && <ProgressBar value={Math.max(Math.min(used / capacity, 1), 0.02)} max={1} label="Storage used" className="mt-1.5" />}
         </span>
       </button>
       <p aria-label="Made with love in Italy by talk2me" className="-mt-1.5 shrink-0 text-center text-2xs text-fg-subtle">

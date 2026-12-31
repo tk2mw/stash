@@ -1,4 +1,4 @@
-import { useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { useState, useMemo, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
 import { AnimatePresence, motion, useAnimationFrame, useMotionValue, useSpring, useTransform } from "motion/react";
 import { Popover } from "@animate-ui/react/primitives/base-ui/popover";
 import {
@@ -448,14 +448,21 @@ function Details({ track }: { track: Track }) {
   );
 }
 
-// What plays next, from the current queue.
+// What plays next, from the current queue. A large queue keeps only a few hundred rows in the DOM:
+// the ones around the current track, with the rest counted at the bottom.
 function Queue({ onSelect }: { onSelect: (id: string) => void }) {
   const { state } = useStore();
   const queue = usePlayer((s) => s.queue);
   const current = usePlayer((s) => s.id);
   const playing = usePlayer((s) => s.playing);
-  const items = queue.map((id) => state.tracks.find((t) => t.id === id)).filter((t): t is Track => !!t && playable(t) && !t.trashedAt);
-  if (!items.length) return <p className="text-sm text-fg-muted">Nothing queued. Play a track and the rest of its list lines up here.</p>;
+  // look the queue up in a map, not .find: the library can hold tens of thousands of tracks
+  const byId = useMemo(() => new Map(state.tracks.map((t) => [t.id, t] as const)), [state.tracks]);
+  const all = queue.map((id) => byId.get(id)).filter((t): t is Track => !!t && playable(t) && !t.trashedAt);
+  const here = all.findIndex((t) => t.id === current);
+  const start = Math.max(0, (here < 0 ? 0 : here - 8));
+  const items = all.slice(start, start + 400);
+  const remaining = all.length - start - items.length;
+  if (!all.length) return <p className="text-sm text-fg-muted">Nothing queued. Play a track and the rest of its list lines up here.</p>;
   return (
     <ul className="-mx-1 h-full space-y-0.5 overflow-y-auto px-1">
       {items.map((t, i) => (
@@ -490,6 +497,9 @@ function Queue({ onSelect }: { onSelect: (id: string) => void }) {
           </button>
         </motion.li>
       ))}
+      {remaining > 0 && (
+        <li className="px-1.5 py-1 text-xs text-fg-subtle">{remaining.toLocaleString()} more below</li>
+      )}
     </ul>
   );
 }

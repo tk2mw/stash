@@ -20,7 +20,7 @@ import { TitleBar } from "./app/TitleBar";
 import { Onboarding } from "./app/Onboarding";
 import { useProfile } from "./store/profile";
 import { ACCEPT } from "./store/audio";
-import { allowFolder, useFolder } from "./store/folder";
+import { allowFolder, allowLinkedFolder, useFolder } from "./store/folder";
 import { TrackBrowser } from "./app/TrackBrowser";
 import { viewFor } from "./app/views";
 
@@ -42,11 +42,15 @@ function Shell() {
   const playingId = usePlayer((s) => s.id);
 
   // the player finds tracks through the latest state; a track starting becomes the selected one
-  const tracksRef = useRef(state.tracks);
-  tracksRef.current = state.tracks;
+  // a map, not .find: the queue can hold tens of thousands of ids and the player looks them up on every
+  // track change — 20,000 × 20,000 searches would freeze the page, the map is O(1)
+  const trackIndex = useRef(new Map<string, (typeof state.tracks)[number]>());
+  useEffect(() => {
+    trackIndex.current = new Map(state.tracks.map((t) => [t.id, t] as const));
+  }, [state.tracks]);
   useEffect(() => {
     player.bind(
-      (id) => tracksRef.current.find((t) => t.id === id),
+      (id) => trackIndex.current.get(id),
       (id) => {
         setSelectedId(id);
         actions.bump();
@@ -62,12 +66,26 @@ function Shell() {
     if (!tourSeen()) dialog({ kind: "tour" });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // after a browser restart Chrome may want a new OK for the stash folder: ask once, with a button (it needs a click)
-  const { folder, access } = useFolder();
+  // after a browser restart Chrome may want a new OK for the stash folder or the linked one: ask once, with a button (it needs a click)
+  const { folder, access, source, sourceAccess } = useFolder();
   useEffect(() => {
-    if (folder && access === "prompt")
-      toast("Allow stash to open your folder", { description: `Needed to play and save sounds in ${folder.place}.`, action: { label: "Allow", onClick: allowFolder }, timeout: 0 });
-  }, [folder, access]);
+    const needFolder = !!folder && access === "prompt";
+    const needSource = !!source && sourceAccess === "prompt";
+    if (!needFolder && !needSource) return;
+    toast("Allow stash to open your folder", {
+      description: needFolder ? `Needed to play and save sounds in ${folder!.place}.` : `Needed to read and play sounds from ${source!.place}.`,
+      action: { label: "Allow", onClick: needSource ? allowLinkedFolder : allowFolder },
+      timeout: 0,
+    });
+  }, [folder, access, source, sourceAccess]);
+
+  // linked tracks that haven't been read yet (or changed on disk) get their BPM, key and waveform in the background.
+  // Watching how many are waiting starts the work when a folder is linked or rescanned, and picks it back up
+  // after a restart or once access to the linked folder is allowed again.
+  const pendingLinked = state.tracks.filter((t) => t.linked && !t.linked.analyzed && !t.linked.missing).length;
+  useEffect(() => {
+    if (source && sourceAccess === "granted" && pendingLinked > 0) actions.analyzeLinked();
+  }, [source, sourceAccess, pendingLinked, actions]);
 
   // on Packs, the panel follows the pack wheel: start on the first pack
   useEffect(() => {

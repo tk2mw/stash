@@ -24,6 +24,7 @@
 - **Tags and credits** on every track (producer, engineer, featuring…), all searchable with Ctrl K.
 - **Packs:** build drum kits, loop kits, MIDI and preset kits with subfolders, then export them as a folder, a ZIP or a RAR (with your own WinRAR).
 - **Your files stay yours:** stash keeps them in a folder you pick on your computer, with a size limit you set. Nothing is uploaded anywhere.
+- **Or link a folder you already have:** in Storage, pick a linked folder and stash reads the audio inside it where it is, with nothing copied, renamed or deleted. Rescan picks up new, changed and missing files.
 
 ## Install
 

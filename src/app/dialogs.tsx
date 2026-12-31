@@ -2,11 +2,12 @@ import { createContext, useContext, useState, type FormEvent, type ReactNode } f
 import { BoxIcon, FolderIcon, MusicIcon, PlusIcon, WaveformIcon } from "../ui/icons";
 import { motion } from "motion/react";
 import { ACCEPT, isArchive, isKitFile } from "../store/audio";
+import { getProfile } from "../store/profile";
 import { StorageSettings } from "./StorageSettings";
 import { TourDialog } from "./Tour";
 import { useStore } from "../store/store";
 import { folderLabel, packOf } from "../store/tree";
-import { playable, type ItemType } from "../store/types";
+import { playable, type ItemType, type Track } from "../store/types";
 import { ActivityCalendar } from "../ui/ActivityCalendar";
 import { Button } from "../ui/Button";
 import { Checkbox } from "../ui/Checkbox";
@@ -21,6 +22,7 @@ export type DialogState =
   | { kind: "upload"; files: File[]; folderId: string | null; playlistId?: string }
   | { kind: "confirm"; title: string; description: string; confirm: string; danger?: boolean; onConfirm: () => void }
   | { kind: "edit"; trackId: string }
+  | { kind: "bulkEdit"; ids: string[] }
   | { kind: "move"; ids: string[] }
   | { kind: "playlist"; ids: string[] }
   | { kind: "addTracks"; playlistId: string }
@@ -183,9 +185,10 @@ function EditForm({ trackId, done }: { trackId: string; done: () => void }) {
   }));
   if (!track) return <p className="text-fg-muted">This item no longer exists.</p>;
   const bpm = form.bpm.trim() ? Number(form.bpm) : null;
-  const bpmValid = bpm === null || (Number.isInteger(bpm) && bpm >= 20 && bpm <= 400);
-  const valid = form.title.trim() && bpmValid;
+  const formBpmValid = bpm === null || (Number.isInteger(bpm) && bpm >= 20 && bpm <= 400);
+  const valid = form.title.trim() && formBpmValid;
   const set = (k: keyof typeof form) => (e: { target: { value: string } }) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  const bpmValid = form.bpm.trim() && Number.isInteger(Number(form.bpm)) && Number(form.bpm) >= 20 && Number(form.bpm) <= 400;
 
   const save = (e: FormEvent) => {
     e.preventDefault();
@@ -248,6 +251,85 @@ function EditForm({ trackId, done }: { trackId: string; done: () => void }) {
           Cancel
         </Button>
         <Button type="submit" disabled={!valid}>
+          Save
+        </Button>
+      </div>
+    </form>
+  );
+}
+
+function BulkEditForm({ ids, done }: { ids: string[]; done: () => void }) {
+  const { state, actions } = useStore();
+  const profileName = getProfile()?.name || "Unknown";
+  // Get the selected tracks' current values
+  const tracks = state.tracks.filter((t) => ids.includes(t.id) && !t.trashedAt);
+  if (!tracks.length) return <p className="text-fg-muted">No tracks selected.</p>;
+  // Use the first track as the source of existing values; blank = keep as is
+  const first = tracks[0];
+  const [form, setForm] = useState(() => ({
+    artist: first.artist ?? "",
+    key: first.key ?? "",
+    bpm: first.bpm !== null ? String(first.bpm) : "",
+    tags: first.tags.join(", ") ?? "",
+    folderId: first.folderId ?? "",
+  }));
+  const set = (k: keyof typeof form) => (e: { target: { value: string } }) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  const bpmValid = form.bpm.trim() && Number.isInteger(Number(form.bpm)) && Number(form.bpm) >= 20 && Number(form.bpm) <= 400;
+
+  // Valid if at least one non-blank field has a value that would change something
+  const formValid = form.artist.trim() || form.key.trim() || (form.bpm.trim() && Number.isInteger(Number(form.bpm)) && Number(form.bpm) >= 20 && Number(form.bpm) <= 400) || form.tags.trim() || form.folderId.trim();
+
+  const save = (e: FormEvent) => {
+    e.preventDefault();
+    const updates: Partial<Track> = {};
+    // Only apply non-blank values; keep existing when blank
+    if (form.artist.trim()) updates.artist = form.artist.trim();
+    if (form.key.trim()) updates.key = form.key.trim();
+    if (form.bpm.trim()) {
+      const bpm = Number(form.bpm);
+      if (Number.isInteger(bpm) && bpm >= 20 && bpm <= 400) updates.bpm = bpm;
+    }
+    if (form.tags.trim()) updates.tags = [...new Set(form.tags.split(",").map((t) => t.trim().toLowerCase()).filter(Boolean))];
+    if (form.folderId.trim()) updates.folderId = form.folderId.trim() === "" ? null : form.folderId.trim();
+    actions.updateTracks(ids, updates);
+    done();
+  };
+
+  return (
+    <form onSubmit={save} className="grid grid-cols-2 gap-4 max-w-96">
+      <Field label="Artist">
+        <input value={form.artist} onChange={set("artist")} className={inputClass} placeholder={profileName} />
+      </Field>
+      <Field label="Key">
+        <input list="stash-keys" value={form.key} onChange={set("key")} className={inputClass} placeholder="e.g. C# min" />
+        <datalist id="stash-keys">
+          {KEYS.map((k) => (
+            <option key={k} value={k} />
+          ))}
+        </datalist>
+      </Field>
+      <Field label="BPM">
+        <input inputMode="numeric" value={form.bpm} onChange={set("bpm")} className={inputClass} placeholder="—" aria-invalid={!bpmValid} />
+        {!bpmValid && form.bpm.trim() && <span className="text-sm text-danger">Use a whole number between 20 and 400.</span>}
+      </Field>
+      <Field label="Tags (comma separated)" className="col-span-2">
+        <input value={form.tags} onChange={set("tags")} className={inputClass} placeholder="trap, vocal, 2026" />
+      </Field>
+      <Field label="Folder" className="col-span-2">
+        <select value={form.folderId} onChange={set("folderId")} className={inputClass}>
+          <option value="">No folder</option>
+          {state.folders.map((f) => (
+            <option key={f.id} value={f.id}>
+              {folderLabel(state.folders, f.id)}
+            </option>
+          ))}
+        </select>
+      </Field>
+      <div className="col-span-2 mt-1 flex justify-end gap-2">
+        <Button variant="secondary" onClick={done}>
+          Cancel
+        </Button>
+        <Button type="submit" disabled={!formValid}>
           Save
         </Button>
       </div>
@@ -411,6 +493,12 @@ function DialogHost({ dialog, open, onOpenChange, reopen }: { dialog: DialogStat
       return (
         <Modal open={open} onOpenChange={onOpenChange} title="Edit details">
           <EditForm trackId={dialog.trackId} done={close} />
+        </Modal>
+      );
+    case "bulkEdit":
+      return (
+        <Modal open={open} onOpenChange={onOpenChange} title="Edit metadata">
+          <BulkEditForm ids={dialog.ids} done={close} />
         </Modal>
       );
     case "move":
